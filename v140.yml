@@ -72,14 +72,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(python v140.py --version)" = "140.0.0"
-          python -m py_compile v140.py
+          test "$(python market_scanner.py --version)" = "140.0.0"
+          python -m py_compile market_scanner.py
 
       - name: Initialize only after manual verified flat-state selection
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'initialize_flat' }}
         env:
           MANUAL_FLAT_CONFIRMED: '1'
-        run: python v140.py --initialize-flat
+        run: python market_scanner.py --initialize-flat
 
       - name: Non-destructive migration (destination must not exist)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'migrate_state' }}
@@ -89,7 +89,7 @@ jobs:
         run: |
           set -euo pipefail
           test -n "$SOURCE_STATE"
-          python v140.py --migrate-state "$SOURCE_STATE"
+          python market_scanner.py --migrate-state "$SOURCE_STATE"
 
       - name: Operator-verified reference lock reconciliation
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'reconcile_flat' }}
@@ -100,7 +100,7 @@ jobs:
         run: |
           set -euo pipefail
           test -n "$POSITION_ID"
-          python v140.py --reconcile-flat "$POSITION_ID"
+          python market_scanner.py --reconcile-flat "$POSITION_ID"
 
       - name: Operator-verified alert requeue (never automatic for uncertain SMTP)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'requeue_alert' }}
@@ -111,7 +111,7 @@ jobs:
         run: |
           set -euo pipefail
           test -n "$ALERT_ID"
-          python v140.py --requeue-alert "$ALERT_ID"
+          python market_scanner.py --requeue-alert "$ALERT_ID"
 
       - name: Scan closed candles, match 3-minute OI, and claim actionable alerts
         id: scan_run
@@ -121,7 +121,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python v140.py --scan-and-claim
+          python market_scanner.py --scan-and-claim
 
       # PHASE 1: commit/push evidence and claims before even considering SMTP.
       - name: Persist state, journal, and recordings (fail closed on concurrent writes)
@@ -154,7 +154,7 @@ jobs:
       - name: Arm actionable email events, without connecting to SMTP
         id: arm
         if: ${{ always() && steps.persist_scan.outcome == 'success' && (github.event_name == 'repository_dispatch' || inputs.operation == 'scan') }}
-        run: python v140.py --arm-delivery
+        run: python market_scanner.py --arm-delivery
 
       - name: Persist armed SMTP uncertainty BEFORE sending
         id: persist_arm
@@ -182,7 +182,7 @@ jobs:
           EMAIL_USERNAME: ${{ secrets.EMAIL_USERNAME }}
           SMTP_HOST: smtp.gmail.com
           SMTP_PORT: '465'
-        run: python v140.py --deliver-armed
+        run: python market_scanner.py --deliver-armed
 
       # PHASE 3: save SENT/UNCERTAIN outcome; uncertain items require an explicit
       # mailbox review, not silent automatic retransmission.
