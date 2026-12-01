@@ -32,8 +32,8 @@ from urllib.parse import urlencode, quote
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 
-VERSION = "140.0.0"
-AUDIT_RELEASE = "v140"
+VERSION = "140.1.0"
+AUDIT_RELEASE = "v140_1"
 IST = timezone(timedelta(hours=5, minutes=30))
 INDEX = "NSE_INDEX|Nifty 50"
 ALERT_KINDS = frozenset({"ENTRY", "EXIT", "ADJUST_SL", "T1", "T2"})
@@ -1515,6 +1515,7 @@ class Structure:
     breached: dict[int, datetime]
     range_bounds: tuple[float, float] | None
     setups: list[Setup]
+    overlap: ObservedRange | None = None
 
     @property
     def through(self) -> datetime:
@@ -1522,6 +1523,8 @@ class Structure:
 
     def regime(self, band: StrikeBand | None) -> str:
         if self.range_bounds:
+            if self.overlap and abs(self.move3 or 0) < STRONG_MOVE:
+                return "SIDEWAYS"
             if (
                 band
                 and band.six_quiet()
@@ -1668,6 +1671,158 @@ def established_range(bars: list[Candle], tens: list[Candle], atr: float):
         ):
             return None
         return low, high
+    return None
+
+
+@dataclass(frozen=True)
+class ObservedRange:
+    low: float
+    high: float
+    since: datetime
+    known_at: datetime
+    released_side: int = 0
+    released_at: datetime | None = None
+
+    @property
+    def bounds(self) -> tuple[float, float]:
+        return self.low, self.high
+
+
+def overlapping_range(bars: list[Candle]) -> ObservedRange | None:
+    """Find a two-sided balance before classifying the current push."""
+    for end in range(len(bars) - 1, max(17, len(bars) - 7), -1):
+        for size in (24, 18):
+            core = bars[end - size : end] if end >= size else []
+            if not core:
+                continue
+            low = min(bar.low for bar in core)
+            high = max(bar.high for bar in core)
+            width = high - low
+            typical = volatility(core)
+            if not 1.5 * typical <= width <= min(75, 5.5 * typical):
+                continue
+            if abs(core[-1].close - core[0].open) > 0.4 * width:
+                continue
+            tolerance = min(0.24 * width, typical)
+            halves = (core[: size // 2], core[size // 2 :])
+            if not all(
+                min(bar.low for bar in half) <= low + tolerance
+                and max(bar.high for bar in half) >= high - tolerance
+                for half in halves
+            ):
+                continue
+            # Closes must have traversed both halves of the range.
+            close_low = min(bar.close for bar in core)
+            close_high = max(bar.close for bar in core)
+            if close_high - close_low < 0.45 * width:
+                continue
+
+            tail = [core[-1], *bars[end:]]
+            for i in range(1, len(tail)):
+                pair = tail[i - 1 : i + 1]
+                side = 1 if held(pair, high, 1) else -1 if held(pair, low, -1) else 0
+                if not side:
+                    continue
+                level = high if side > 0 else low
+                if beyond(tail[-1].close, level, side):
+                    return ObservedRange(
+                        low,
+                        high,
+                        core[0].start,
+                        bar_end(core[-1]),
+                        side,
+                        bar_end(tail[i]),
+                    )
+                break
+            return ObservedRange(low, high, core[0].start, bar_end(core[-1]))
+    return None
+
+
+def active_leg_distance(book: Structure, setup: Setup, spot: float) -> dict:
+    """Measure the current impulse from a known turn and its first release."""
+    side = setup.side
+    # Use the session's latest completed three-minute protection for the
+    # opposite side when it was actually broken during this price impulse.
+    reclaim = book.breached.get(-side)
+    horizon = setup.confirmed_at - 42 * MINUTE
+    legs = [bar for bar in book.bars if horizon <= bar.start < setup.confirmed_at]
+    if not legs:
+        return {}
+    origin = min(legs, key=lambda bar: side * defense(bar, side))
+    price = defense(origin, side)
+    following = [
+        bar
+        for bar in book.threes
+        if bar.start > origin.start and bar_end(bar, 3) <= setup.confirmed_at
+    ]
+    min_move = max(15.0, T1_SPOT_BAND[0] / 2)
+    release = next(
+        (bar for bar in following if beyond(bar.close, price, side, min_move)),
+        None,
+    )
+    if release is None:
+        return {}
+    release_at = bar_end(release, 3)
+    if reclaim and release_at < reclaim <= setup.confirmed_at:
+        reclaim_bar = next(
+            (bar for bar in following if bar_end(bar, 3) == reclaim), None
+        )
+        # A real protection break may be a better origin than a small
+        # countertrend push, if it happened within this setup's impulse.
+        reclaim_index = following.index(reclaim_bar) if reclaim_bar else 0
+        if (
+            reclaim_bar
+            and reclaim_index
+            and beyond(reclaim_bar.close, price, side, min_move)
+            and side * (reclaim_bar.close - following[reclaim_index - 1].close)
+            >= max(0.4 * T1_SPOT_BAND[0], 0.65 * book.atr)
+        ):
+            release, release_at = reclaim_bar, reclaim
+    return {
+        "turn_at": origin.start.isoformat(),
+        "turn_level": price,
+        "first_impulse_at": release_at.isoformat(),
+        "first_impulse_close": release.close,
+        "points_from_turn": side * (spot - price),
+        "points_from_first_impulse": side * (spot - release.close),
+        "latest_directional_3m_move": side * (book.move3 or 0),
+    }
+
+
+def range_release(book: Structure, setup: Setup, spot: float) -> str | None:
+    """Require acceptance at the boundary, including a completed defense."""
+    side = setup.side
+    boundary = book.range_bounds[1 if side == 1 else 0]
+    if not beyond(spot, boundary, side):
+        return None
+    if held(book.bars, boundary, side):
+        return "TWO_COMPLETED_CLOSES_BEYOND_RANGE"
+    if not book.overlap or not setup.defended:
+        return None
+    tail = [bar for bar in book.bars if bar.start >= book.overlap.known_at]
+    if len(tail) >= 3:
+        probe = tail[-3]
+        if (
+            beyond(edge(probe, side), boundary, side)
+            and beyond(tail[-1].close, boundary, side)
+            and beyond(defense(tail[-2], side), boundary, side, -book.atr)
+            and all(beyond(spot, edge(bar, side), side) for bar in tail[-3:])
+        ):
+            return "COMPLETED_BOUNDARY_RETEST_AND_LIVE_BREAK"
+    protection = book.protected[-side]
+    breach = book.breached.get(-side)
+    if setup.live_cross and protection and breach and breach <= setup.confirmed_at:
+        after_breach = [bar for bar in tail if bar.start >= breach]
+        if (
+            len(after_breach) >= 2
+            and setup.confirmed_at - breach <= TRIGGER_MAX_AGE
+            and all(
+                beyond(defense(bar, side), protection.price, side)
+                for bar in after_breach
+            )
+            and beyond(spot, setup.level, side)
+        ):
+            return "DEFENDED_PROTECTION_RECLAIM_AND_LIVE_BREAK"
     return None
 
 
@@ -1916,9 +2071,26 @@ def local_setups(book: Structure, local: dict[int, list[Swing]]) -> list[Setup]:
                         anchor.known_at,
                     )
 
-        # For a directional range entry, require two completed closes beyond a
-        # boundary inherited from the preceding completed ten-minute structure.
-        if len(book.tens) >= 2:
+        # Release is explicitly a break and hold of the pre-existing range.
+        overlap = book.overlap
+        if overlap and overlap.released_side == side and overlap.released_at:
+            boundary = overlap.high if side == 1 else overlap.low
+            pivot = next(
+                (p for p in reversed(own) if p.known_at <= overlap.released_at), None
+            )
+            if pivot:
+                add(
+                    "RANGE_BREAK",
+                    side,
+                    pivot,
+                    boundary,
+                    overlap.released_at,
+                    pivot.price,
+                    True,
+                    False,
+                    overlap.released_at,
+                )
+        elif not overlap and len(book.tens) >= 2:
             old = established_range(bars[:-2], book.tens[:-1], book.atr)
             if old:
                 boundary = old[1] if side == 1 else old[0]
@@ -1956,7 +2128,14 @@ def build_book(bars: list[Candle], opens: datetime) -> Structure:
     acceleration = (
         move - (threes[-2].close - threes[-3].close) if len(threes) >= 3 else None
     )
-    bounds = established_range(bars, tens, atr) if not trend else None
+    overlap = overlapping_range(bars)
+    bounds = (
+        overlap.bounds
+        if overlap and not overlap.released_side
+        else established_range(bars, tens, atr)
+        if not trend and not overlap
+        else None
+    )
     book = Structure(
         opens,
         bars,
@@ -1973,6 +2152,7 @@ def build_book(bars: list[Candle], opens: datetime) -> Structure:
         breached,
         bounds,
         [],
+        overlap,
     )
     return replace(book, setups=local_setups(book, local))
 
@@ -2123,6 +2303,17 @@ def same_pair_contracts(current: OIPair, previous: OIPair) -> bool:
     )
 
 
+def near_watch_zone(book: Structure, zone: DefenseZone, spot: float) -> bool:
+    return any(
+        min(
+            abs(spot - test.price),
+            *(abs(defense(bar, zone.side) - test.price) for bar in book.bars[-3:]),
+        )
+        <= zone.tolerance
+        for test in zone.tests[-3:]
+    ) and beyond(spot, zone.invalidation, zone.side, -zone.tolerance)
+
+
 def nearby_zones(
     book: Structure,
     spot: float,
@@ -2140,18 +2331,7 @@ def nearby_zones(
         choices, _ = chain_choices(side, grid, band, pairs, listed, None)
         choices = [choice for choice in choices if choice.signal.rule]
         for zone in zones:
-            recent = book.bars[-3:]
-            nearby = any(
-                min(
-                    abs(spot - test.price),
-                    *(abs(defense(bar, side) - test.price) for bar in recent),
-                )
-                <= zone.tolerance
-                for test in zone.tests[-3:]
-            )
-            if not nearby:
-                continue
-            if not beyond(spot, zone.invalidation, side, -zone.tolerance):
+            if not near_watch_zone(book, zone, spot):
                 continue
             usable = []
             for choice in choices:
@@ -2344,6 +2524,7 @@ def plan_entry(
     now: datetime,
     last_exit: datetime | None,
     cfg: Config,
+    last_exit_side: int | None = None,
 ) -> tuple[RiskPlan | None, dict]:
     side = setup.side
     gap = side * (spot - setup.level)
@@ -2354,7 +2535,11 @@ def plan_entry(
         failures.append("INDEX_QUOTE_PREDATES_TRIGGER")
     if now - setup.confirmed_at > TRIGGER_MAX_AGE:
         failures.append("TRIGGER_EXPIRED")
-    if last_exit and min(setup.confirmed_at, setup.premise_at) <= last_exit:
+    if last_exit and (
+        setup.confirmed_at <= last_exit
+        or setup.premise_at <= last_exit
+        and (last_exit_side in (None, side) or setup.live_cross)
+    ):
         failures.append("TRIGGER_OR_PREMISE_PREDATES_EXIT")
     if gap <= 0:
         failures.append("PRICE_BACK_BEHIND_TRIGGER")
@@ -2373,17 +2558,49 @@ def plan_entry(
     reverses = setup.kind.startswith("REVERSAL")
     if book.trend == -side and -side not in book.breached and not reverses:
         failures.append("OPPOSITE_PROTECTED_STRUCTURE")
-    if book.range_bounds and not reverses and setup.kind != "RANGE_BREAK":
+    range_room = None
+    range_confirmation = None
+    if book.range_bounds:
         lo, hi = book.range_bounds
-        if not held(book.bars, hi if side == 1 else lo, side):
+        near_edge = lo if side == 1 else hi
+        far_edge = hi if side == 1 else lo
+        range_room = side * (far_edge - spot)
+        edge_rejection = (
+            reverses
+            and setup.defended
+            and abs(setup.origin.price - near_edge) <= min(12.0, book.atr)
+            and range_room >= T1_SPOT_BAND[0]
+        )
+        range_confirmation = (
+            "DEFENDED_EDGE_REJECTION_WITH_ROOM"
+            if edge_rejection
+            else range_release(book, setup, spot)
+        )
+        if not range_confirmation:
             failures.append("INTACT_RANGE_AWAITING_BREAK_AND_HOLD")
     minimum_reset = max(cfg.initial_stop_points, setup.parent_excursion / 3)
+    opposing_breach = book.breached.get(-side)
+    genuine_transition = (
+        reverses
+        and book.trend != side
+        or reverses
+        and opposing_breach is not None
+        and setup.premise_at <= opposing_breach <= setup.confirmed_at
+        and setup.confirmed_at - opposing_breach <= TRIGGER_MAX_AGE
+    )
     if (
-        not reverses
+        not genuine_transition
         and setup.parent_excursion >= PARENT_MATURITY
         and setup.reset_distance < minimum_reset
     ):
         failures.append("EXTENDED_PARENT_LEG_WITHOUT_RESET")
+    leg = active_leg_distance(book, setup, spot)
+    if (
+        leg.get("points_from_turn", 0) >= 1.5 * T1_SPOT_BAND[0]
+        and leg["points_from_first_impulse"] >= 0.75 * T1_SPOT_BAND[0]
+        and setup.reset_distance < minimum_reset
+    ):
+        failures.append("FIRST_IMPULSE_EXTENDED_WITHOUT_FRESH_RESET")
 
     path = target_path(
         book, grid, pairs, spot, side, spot + side * T2_SPOT_BAND[1], previous
@@ -2413,7 +2630,13 @@ def plan_entry(
     t2, t2_source = target(T2_SPOT_BAND)
     room = side * (t1 - spot)
     if any(side * (level - spot) < room - 1e-8 for level, _ in path.barriers):
-        failures.append("ACTIVE_OBSTACLE_BEFORE_T1")
+        range_failure = "INTACT_RANGE_AWAITING_BREAK_AND_HOLD"
+        insert_at = (
+            failures.index(range_failure)
+            if range_failure in failures
+            else len(failures)
+        )
+        failures.insert(insert_at, "ACTIVE_OBSTACLE_BEFORE_T1")
     if any(side * (level - spot) < room - 1e-8 for level in path.unknown):
         failures.append("TARGET_PATH_OI_UNAVAILABLE")
     risk = cfg.initial_stop_points
@@ -2436,8 +2659,157 @@ def plan_entry(
         "trigger_age_seconds": age,
         "max_trigger_distance": max_gap,
         "parent_reset_required_points": minimum_reset,
+        "genuine_direction_change": genuine_transition,
+        "active_leg": leg,
+        "points_to_range_boundary": range_room,
+        "range_confirmation": range_confirmation,
         "target_path": path.audit(spot, side),
         "plan": asdict(plan),
+    }
+
+
+def expiry_book_context(
+    engine: dict,
+    expiry: str,
+    band: StrikeBand | None,
+    listed: dict,
+    quotes: dict,
+    spot: float | None,
+    quote_at: datetime | None,
+    now: datetime,
+    cfg: Config,
+) -> dict:
+    """Track the same ATM pair by instrument, independent of the OI signal."""
+    if expiry != now.date().isoformat():
+        return {"state": "OTHER_EXPIRY", "expiry": expiry}
+    if not band or spot is None or quote_at is None:
+        return {"state": "SYNCHRONIZED_PREMIUM_UNAVAILABLE", "expiry": expiry}
+    legs = {}
+    for kind, side in (("CE", 1), ("PE", -1)):
+        row = listed.get((kind, band.atm), {})
+        key = row.get("instrument_key")
+        q = quotes.get(key)
+        try:
+            bid = checked_quote(q, now, cfg.quote_max_age_seconds, "bid")
+            ask = checked_quote(q, now, cfg.quote_max_age_seconds, "ask")
+            observed = timestamp(q["timestamp"])
+            if (
+                bid > ask
+                or abs((observed - quote_at).total_seconds())
+                > cfg.quote_max_skew_seconds
+            ):
+                raise DataError("INVALID_ATM_PREMIUM_BOOK")
+        except (DataError, KeyError, TypeError):
+            return {
+                "state": "SYNCHRONIZED_PREMIUM_UNAVAILABLE",
+                "expiry": expiry,
+                "strike": band.atm,
+            }
+        mid = (bid + ask) / 2
+        intrinsic = max(0.0, side * (spot - band.atm))
+        oi_pair = band.pairs.get(0, OIPair(band.atm, None, None))
+        oi_leg = oi_pair.call if side == 1 else oi_pair.put
+        legs[kind] = {
+            "key": key,
+            "mid": mid,
+            "intrinsic": intrinsic,
+            "time_value": max(0.0, mid - intrinsic),
+            "quote_at": observed.isoformat(),
+            "oi": oi_leg.row.oi if oi_leg else None,
+        }
+
+    if (
+        abs(
+            (
+                timestamp(legs["CE"]["quote_at"]) - timestamp(legs["PE"]["quote_at"])
+            ).total_seconds()
+        )
+        > cfg.quote_max_skew_seconds
+    ):
+        return {
+            "state": "SYNCHRONIZED_PREMIUM_UNAVAILABLE",
+            "expiry": expiry,
+            "strike": band.atm,
+        }
+    total = sum(leg["time_value"] for leg in legs.values())
+    reading = {
+        "at": quote_at.isoformat(),
+        "expiry": expiry,
+        "strike": band.atm,
+        "spot": spot,
+        "combined_time_value": total,
+        "legs": legs,
+    }
+    history = engine.get("v140_1_expiry_books", [])
+    earlier = [
+        old
+        for old in history
+        if old["expiry"] == expiry
+        and old["strike"] == band.atm
+        and all(old["legs"][kind]["key"] == leg["key"] for kind, leg in legs.items())
+        and 5 * MINUTE <= quote_at - timestamp(old["at"]) <= 30 * MINUTE
+        and abs(spot - old["spot"]) <= T1_SPOT_BAND[0] / 3
+    ]
+    history = [old for old in history if quote_at - timestamp(old["at"]) <= 30 * MINUTE]
+    if not history or timestamp(history[-1]["at"]) < quote_at:
+        history.append(reading)
+    engine["v140_1_expiry_books"] = history[-24:]
+    if not earlier:
+        return reading | {"state": "NO_COMPARABLE_BASELINE"}
+    base = earlier[0]
+    drop = base["combined_time_value"] - total
+    compression = drop >= max(3.0, 0.08 * base["combined_time_value"])
+    open_interest_with_compression = [
+        kind
+        for kind, leg in legs.items()
+        if compression
+        and leg["oi"] is not None
+        and base["legs"][kind]["oi"] is not None
+        and leg["oi"] > base["legs"][kind]["oi"]
+        and leg["time_value"] < base["legs"][kind]["time_value"]
+    ]
+    return reading | {
+        "state": "TIME_VALUE_COMPRESSION"
+        if compression
+        else "TIME_VALUE_STABLE_OR_RISING",
+        "comparison_at": base["at"],
+        "spot_change": spot - base["spot"],
+        "combined_time_value_change": -drop,
+        "oi_build_with_premium_compression": open_interest_with_compression,
+    }
+
+
+def expiry_entry_check(
+    contract: dict,
+    plan: RiskPlan,
+    spot: float,
+    side: int,
+    now: datetime,
+    deadline: datetime,
+    premium_context: dict,
+) -> dict | None:
+    if contract["expiry"] != now.date().isoformat():
+        return None
+    strike, ask, bid = contract["strike"], contract["ask"], contract["bid"]
+    intrinsic = max(0.0, side * (spot - strike))
+    target_intrinsic = max(0.0, side * (plan.t1 - strike))
+    required = max(2 * (ask - bid), 0.10 * T1_SPOT_BAND[0])
+    compression = premium_context.get("state") == "TIME_VALUE_COMPRESSION"
+    late_session = deadline - now <= 180 * MINUTE
+    enforced = late_session or compression
+    return {
+        "entry_intrinsic": intrinsic,
+        "entry_time_value": max(0.0, ask - intrinsic),
+        "t1_intrinsic_zero_time_value": target_intrinsic,
+        "t1_intrinsic_less_entry_ask": target_intrinsic - ask,
+        "minimum_t1_intrinsic_buffer": required,
+        "premium_context": premium_context.get("state"),
+        "guard": "LATE_EXPIRY_SESSION"
+        if late_session
+        else "OBSERVED_COMPRESSION"
+        if compression
+        else "AUDIT_ONLY",
+        "passes": not enforced or target_intrinsic - ask >= required,
     }
 
 
@@ -2459,6 +2831,8 @@ def consider_entry(
     now: datetime,
     initial_atm: float | None,
     fresh_book: dict,
+    deadline: datetime,
+    premium_context: dict,
     price_is_current: bool = True,
 ) -> str:
     # Both directional reads run even inside ranges and while a position is
@@ -2475,7 +2849,9 @@ def consider_entry(
             previous_pairs,
         )
     entered = engine.setdefault("v140_entered", [])
-    last_exit = timestamp(state["last_exit"]["at"]) if state.get("last_exit") else None
+    exit_state = state.get("last_exit") or {}
+    last_exit = timestamp(exit_state["at"]) if exit_state else None
+    last_exit_side = {"BULLISH": 1, "BEARISH": -1}.get(exit_state.get("direction"))
     eligible = []
     for setup in book.setups:
         plan, assessment = plan_entry(
@@ -2489,6 +2865,7 @@ def consider_entry(
             now,
             last_exit,
             cfg,
+            last_exit_side,
         )
         failures = assessment["failed_checks"]
         if not price_is_current:
@@ -2561,8 +2938,17 @@ def consider_entry(
             except (DataError, KeyError, ValueError, TypeError) as exc:
                 check["reason"] = str(exc)
                 continue
-            check["reason"] = "QUALIFIED_QUOTE"
             check["book"] = contract.copy()
+            expiry_check = expiry_entry_check(
+                contract, plan, spot, setup.side, now, deadline, premium_context
+            )
+            if expiry_check:
+                check["expiry_risk"] = expiry_check
+                if not expiry_check["passes"]:
+                    check["reason"] = "EXPIRY_T1_INTRINSIC_BUFFER_INSUFFICIENT"
+                    continue
+                contract["expiry_risk"] = expiry_check
+            check["reason"] = "QUALIFIED_QUOTE"
             contract["oi_confirmation"] = choice.signal.public()
             rank = (
                 -setup.confirmed_at.timestamp(),
@@ -2584,7 +2970,15 @@ def consider_entry(
             check.get("reason") == "QUALIFIED_QUOTE"
             for check in assessment["quote_checks"]
         ):
-            failures.append("DIRECTIONAL_OPTION_QUOTES_UNAVAILABLE")
+            rejected_expiry = any(
+                check.get("reason") == "EXPIRY_T1_INTRINSIC_BUFFER_INSUFFICIENT"
+                for check in assessment["quote_checks"]
+            )
+            failures.append(
+                "EXPIRY_T1_INTRINSIC_BUFFER_INSUFFICIENT"
+                if rejected_expiry
+                else "DIRECTIONAL_OPTION_QUOTES_UNAVAILABLE"
+            )
 
     if price_is_current:
         seen = engine.setdefault("v140_seen_triggers", {})
@@ -3064,9 +3458,12 @@ def capture_oi(
         return contracts, None, None
 
 
-def scan(state: dict, api, cfg: Config, clock_fn=None, clock_sink: list | None = None):
+def scan_core(
+    state: dict, api, cfg: Config, clock_fn=None, clock_sink: list | None = None
+):
     clock = ScanClock(clock_fn, clock_sink)
     now = clock()
+    required_close = exact_minute(now - timedelta(seconds=cfg.feed_grace_seconds))
     engine = ensure_engine(state, now)
     active = state.get("position")
     result = {
@@ -3152,8 +3549,9 @@ def scan(state: dict, api, cfg: Config, clock_fn=None, clock_sink: list | None =
         if clock.last < deadline
         else ([], None, None)
     )
-    expected = exact_minute(clock.last - timedelta(seconds=cfg.feed_grace_seconds))
-    if price.through != expected and clock.last + timedelta(seconds=8) < deadline:
+    if (not price.through or price.through < required_close) and clock.last + timedelta(
+        seconds=8
+    ) < deadline:
         price = capture_price(price, api, clock, session, cfg, result)
     engine["closed_candles"] = [serialize_bar(b) for b in price.bars]
     book = build_book(price.bars, opens) if price.bars else None
@@ -3201,24 +3599,34 @@ def scan(state: dict, api, cfg: Config, clock_fn=None, clock_sink: list | None =
         if spot is not None and grid and grid[0] <= spot <= grid[-1]
         else None
     )
-    orders = (
-        watch_quote_keys(spot, grid, listed)
-        if book
+    same_day_expiry = sample is not None and sample.expiry == now.date().isoformat()
+    watch = (
+        book is not None
         and spot is not None
-        and now < deadline
-        and listed
-        and window
         and (
             book.setups
             or any(
-                min(abs(spot - zone.price), abs(spot - zone.anchor.price))
-                <= zone.tolerance
+                near_watch_zone(book, zone, spot)
                 for zones in book.zones.values()
                 for zone in zones
             )
         )
-        else []
     )
+    orders = []
+    if initial_atm is not None and now < deadline and listed:
+        if window and watch:
+            orders = watch_quote_keys(spot, grid, listed)
+        if same_day_expiry:
+            # The expiry context needs the ATM companion pair even if this
+            # scan only has a watch. Include adjacent ATMs for quote drift.
+            center = grid.index(initial_atm)
+            atm_books = [
+                listed[(side, strike)]["instrument_key"]
+                for strike in grid[max(0, center - 1) : center + 2]
+                for side in ("CE", "PE")
+                if (side, strike) in listed
+            ]
+            orders = list(dict.fromkeys([*orders, *atm_books]))
     fresh_book = {}
     if orders:
         try:
@@ -3250,7 +3658,11 @@ def scan(state: dict, api, cfg: Config, clock_fn=None, clock_sink: list | None =
     ):
         spot = quote_at = None
     expected = exact_minute(now - timedelta(seconds=cfg.feed_grace_seconds))
-    result["candle_coverage"] = price.audit(expected)
+    result["candle_coverage"] = price.audit(required_close)
+    result["candle_coverage"]["decision_expected_through"] = expected.isoformat()
+    result["candle_coverage"]["decision_lag_minutes"] = (
+        (expected - price.through) // MINUTE if price.through else None
+    )
     if (
         window
         and (now - window.snapshot.at).total_seconds() > cfg.quote_max_age_seconds
@@ -3269,6 +3681,17 @@ def scan(state: dict, api, cfg: Config, clock_fn=None, clock_sink: list | None =
         "final_atm": band.atm if band else None,
     }
 
+    expiry_context = expiry_book_context(
+        engine,
+        sample.expiry if sample else "",
+        band,
+        listed,
+        fresh_book,
+        spot,
+        quote_at,
+        now,
+        cfg,
+    )
     if active:
         confirms = False
         if (
@@ -3315,6 +3738,8 @@ def scan(state: dict, api, cfg: Config, clock_fn=None, clock_sink: list | None =
         "move_3m": book.move3,
         "acceleration_3m": book.acceleration,
         "range": book.range_bounds,
+        "range_evidence": jsonable(asdict(book.overlap)) if book.overlap else None,
+        "expiry_premium_context": expiry_context,
         "protected_high": jsonable(asdict(book.protected[-1]))
         if book.protected[-1]
         else None,
@@ -3353,7 +3778,12 @@ def scan(state: dict, api, cfg: Config, clock_fn=None, clock_sink: list | None =
     }
     if now < max(day_time(now, *ENTRY_START), opens + 6 * MINUTE):
         return finish("COLLECTING_OPENING_BASELINE")
-    price_is_current = price.covers_entry(expected) and price.tail_size >= 6
+    price_is_current = (
+        price.through is not None
+        and price.through >= required_close
+        and expected - price.through <= MINUTE
+        and price.tail_size >= 6
+    )
     if spot is None:
         return finish("INDEX_QUOTE_UNAVAILABLE_FOR_ENTRY")
     if now >= min(day_time(now, *ENTRY_END), deadline - 10 * MINUTE):
@@ -3382,6 +3812,8 @@ def scan(state: dict, api, cfg: Config, clock_fn=None, clock_sink: list | None =
         now,
         initial_atm,
         fresh_book,
+        deadline,
+        expiry_context,
         price_is_current,
     )
     if not price_is_current:
@@ -3401,12 +3833,154 @@ def scan(state: dict, api, cfg: Config, clock_fn=None, clock_sink: list | None =
             )
         )
         return result, clock.samples
-    if reason in {
+    if not book.range_bounds and reason in {
         "ENTRY_AND_DEFENSE_OI_NOT_ALIGNED",
         "CONFLICTING_QUALIFIED_DIRECTIONS",
     }:
         result["market_assessment"]["state"] = "MIXED"
     return finish(reason)
+
+
+def add_exit_option_prices(
+    state: dict, result: dict, api, clock: ScanClock, cfg: Config
+):
+    """Enrich only newly queued reference exits, after the entry decision."""
+    ids = set(result.get("alerts_created", ()))
+    events = [
+        event
+        for event in state["outbox"]
+        if event["id"] in ids
+        and event["status"] == "PENDING"
+        and event["kind"] in ("T1", "T2", "EXIT")
+        and "option_price" not in event.get("email_observation", {})
+    ]
+    if not events:
+        return
+    results = []
+    for key in dict.fromkeys(
+        event["details"]["position"]["instrument_key"] for event in events
+    ):
+        batch = [
+            event
+            for event in events
+            if event["details"]["position"]["instrument_key"] == key
+        ]
+        current_session = [
+            event
+            for event in batch
+            if timestamp(
+                event["details"].get("effective_at") or event["details"]["observed_at"]
+            ).date()
+            == clock.last.date()
+        ]
+        same_minute = {
+            event["id"]
+            for event in current_session
+            if (event["details"].get("source") or "").startswith(
+                ("COMPLETED_1M", "COMPLETED_3M", "SESSION_CUTOFF")
+            )
+        }
+
+        detection, minutes, quote_error, candle_error = None, {}, None, None
+        if current_session:
+            try:
+                quotes = api.quotes([INDEX, key])
+            except (DataError, ProviderError) as exc:
+                quotes, quote_error = {}, str(exc)
+            captured_at = clock()
+            if not quote_error:
+                try:
+                    option, index = quotes.get(key), quotes.get(INDEX)
+                    bid = checked_quote(
+                        option, captured_at, cfg.quote_max_age_seconds, "bid"
+                    )
+                    ask = checked_quote(
+                        option, captured_at, cfg.quote_max_age_seconds, "ask"
+                    )
+                    checked_quote(index, captured_at, cfg.quote_max_age_seconds)
+                    option_at = timestamp(option["timestamp"])
+                    index_at = timestamp(index["timestamp"])
+                    read_number(option.get("bid_qty"), "bid_qty", positive=True)
+                    if (
+                        bid > ask
+                        or abs((option_at - index_at).total_seconds())
+                        > cfg.quote_max_skew_seconds
+                    ):
+                        raise DataError("INVALID_OR_UNSYNCHRONIZED_EXIT_BOOK")
+                    detection = {
+                        "bid": bid,
+                        "ask": ask,
+                        "at": option_at.isoformat(),
+                        "index_quote_at": index_at.isoformat(),
+                    }
+                except (DataError, KeyError, TypeError, AttributeError) as exc:
+                    quote_error = str(exc)
+        if same_minute:
+            try:
+                raw = api.candles(key)
+            except (DataError, ProviderError) as exc:
+                raw, candle_error = [], str(exc)
+            received_at = clock()
+            if not candle_error:
+                try:
+                    minutes = {
+                        bar_end(bar): bar
+                        for bar in parse_candles(raw, received_at)
+                        if bar.start.date() == received_at.date() and bar.volume > 0
+                    }
+                except DataError as exc:
+                    candle_error = str(exc)
+
+        for event in batch:
+            details = event["details"]
+            event_at = timestamp(details.get("effective_at") or details["observed_at"])
+            candle = minutes.get(event_at) if event["id"] in same_minute else None
+            observation = {"instrument_key": key, "event_at": event_at.isoformat()}
+            if candle:
+                observation["minute_close"] = {
+                    "price": candle.close,
+                    "at": event_at.isoformat(),
+                }
+            elif event["id"] in same_minute:
+                observation["minute_error"] = (
+                    candle_error or "NO_TRADED_OPTION_CANDLE_FOR_TOUCH_MINUTE"
+                )
+            if event not in current_session:
+                observation["quote_error"] = "PRIOR_SESSION_OPTION_PRICE_UNAVAILABLE"
+            elif detection:
+                delay = (timestamp(detection["at"]) - event_at).total_seconds()
+                # A pre-event sample can never stand in for an exit quote.
+                if delay >= 0:
+                    observation["detection_quote"] = detection | {
+                        "delay_seconds": delay
+                    }
+                else:
+                    observation["quote_error"] = "OPTION_QUOTE_PREDATES_EVENT"
+            else:
+                observation["quote_error"] = quote_error
+            event.setdefault("email_observation", {})["option_price"] = observation
+            results.append({"alert_id": event["id"], **observation})
+    result["exit_option_prices"] = results
+
+
+def scan(
+    state: dict,
+    api,
+    cfg: Config,
+    clock_fn=None,
+    clock_sink: list | None = None,
+    *,
+    exit_price_observations: bool = True,
+):
+    result, samples = scan_core(
+        state, api, cfg, clock_fn=clock_fn, clock_sink=clock_sink
+    )
+    if exit_price_observations and result.get("alerts_created"):
+        observation_clock = ScanClock(clock_fn, clock_sink)
+        observation_clock.last = timestamp(samples[-1])
+        add_exit_option_prices(state, result, api, observation_clock, cfg)
+        samples.extend(observation_clock.samples)
+    return result, samples
 
 
 def email_price(value: Any, pattern: str) -> str:
@@ -3447,7 +4021,14 @@ def mail_content(event: dict) -> tuple[str, str]:
     side = position.get("side")
     strike = email_price(position.get("strike"), ".2f")
     contract = f"{strike} {side}" if side in ("CE", "PE") else strike
-    premium = email_price(position.get("entry_ask"), ".2f")
+    closing_event = kind in ("T1", "T2", "EXIT")
+    option = observation.get("option_price") or {}
+    minute_quote = option.get("minute_close") or {}
+    detection = option.get("detection_quote") or {}
+    if closing_event:
+        premium = email_price(minute_quote.get("price") or detection.get("bid"), ".2f")
+    else:
+        premium = email_price(position.get("entry_ask"), ".2f")
     spot = observation.get("spot")
     if kind == "ENTRY":
         spot = position.get("entry_spot")
@@ -3492,11 +4073,29 @@ def mail_content(event: dict) -> tuple[str, str]:
     fields = [
         f"NIFTY Spot: {spot_text}",
         f"Strike: {contract}",
-        f"Option price at selection: {premium}",
         f"T1 (underlying): {t1}",
         f"T2 (underlying): {t2}",
         f"SL (underlying): {stop}",
     ]
+    if closing_event:
+        option_lines = []
+        if minute_quote:
+            clock_text = timestamp(minute_quote["at"]).strftime("%H:%M:%S")
+            option_lines.append(
+                f"Option close in event minute: {email_price(minute_quote['price'], '.2f')} "
+                f"({clock_text} IST)"
+            )
+        if detection:
+            clock_text = timestamp(detection["at"]).strftime("%H:%M:%S")
+            delay = detection["delay_seconds"]
+            timing = f", {delay:.1f}s after event reference time" if delay >= 1 else ""
+            option_lines.append(
+                f"Option bid / ask when detected: {email_price(detection['bid'], '.2f')} / "
+                f"{email_price(detection['ask'], '.2f')} ({clock_text} IST{timing})"
+            )
+        fields[2:2] = option_lines or ["Option price at event: Unavailable"]
+    else:
+        fields.insert(2, f"Option price at selection: {premium}")
     touch = observation.get("target_touch_extreme")
     if kind in ("T1", "T2") and touch in ("high", "low", "close"):
         trigger_spot = email_price(observation.get("target_touch_spot"), ",.4f")
@@ -3723,6 +4322,7 @@ def recorded_scan(
             "after_scan_state_sha256": scan_state_hash,
             "result": result,
             "email_observations": True,
+            "exit_price_observations": True,
             "source_file_sha256": hashlib.sha256(
                 Path(__file__).read_bytes()
             ).hexdigest(),
@@ -3803,7 +4403,11 @@ def replay_recordings(directory: Path, cfg: Config, output: Path) -> int:
             clock = iter(r["clock_samples"])
             recorded_cfg = Config(**r["config"]) if "config" in r else cfg
             evaluated, _ = scan(
-                s, api, recorded_cfg, clock_fn=lambda: timestamp(next(clock))
+                s,
+                api,
+                recorded_cfg,
+                clock_fn=lambda: timestamp(next(clock)),
+                exit_price_observations=r.get("exit_price_observations", False),
             )
             if next(clock, None) is not None:
                 raise ScannerError("Captured clock samples were not all consumed")
