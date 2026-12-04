@@ -20,7 +20,7 @@ import time
 from typing import Callable
 from urllib.parse import quote
 
-from v140_1 import (
+from market_scanner import (
     INDEX,
     IST,
     MINUTE,
