@@ -1,220 +1,138 @@
-name: NIFTY scanner v140 (3-minute Cloudflare dispatch)
+name: NIFTY scanner v141
 
-# NO GitHub cron: keep the existing Cloudflare Worker and its 3-minute cadence.
-# Supports workflow_dispatch (the previous integration) plus optional repository_dispatch.
 on:
+  # Cloudflare dispatches this workflow with operation=preopen at 08:50 IST.
+  workflow_call:
+    inputs:
+      routed:
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       operation:
-        description: "scan, or an EXPLICIT manual state operation after broker/mailbox verification"
+        description: v141 scanner operation
         type: choice
-        required: true
+        options: [scan, preopen, reconcile_flat, requeue_alert]
         default: scan
-        options: [scan, initialize_flat, migrate_state, reconcile_flat, requeue_alert]
-      source_state:
-        description: "Existing repo state path for migrate_state (only when destination absent)"
+        required: true
+      verified_id:
+        description: Exact position or alert ID after broker or mailbox verification
         type: string
-        required: false
-      position_id:
-        description: "For reconcile_flat: exact open reference ID; broker position must be checked first"
-        type: string
-        required: false
-      alert_id:
-        description: "For requeue_alert: exact event ID; mailbox non-delivery must be verified"
-        type: string
-        required: false
-  repository_dispatch:
-    types: [nifty-market-scan]
 
 permissions:
   contents: write
 
-concurrency:
-  group: nifty-market-scanner
-  cancel-in-progress: false
-
 jobs:
-  scan:
-    if: ${{ vars.NIFTY_SCANNER_VERSION != 'v141' || (github.event_name == 'workflow_dispatch' && inputs.operation != 'scan') }}
+  scanner:
     runs-on: ubuntu-latest
     timeout-minutes: 12
     environment: Production
+    concurrency:
+      group: ${{ inputs.routed && format('nifty-v141-routed-{0}', github.run_id) || 'nifty-market-scanner' }}
+      cancel-in-progress: false
     env:
-      STATE_FILE: state/market_state_v120_3.json
-      AUDIT_DIR: audit
-      NIFTY_SCANNER_CONFIG: ${{ vars.NIFTY_SCANNER_CONFIG }}
-      NOTIFICATION_CLAIM_TOKEN: ${{ github.run_id }}:${{ github.run_attempt }}
+      V141_MODE: ${{ vars.NIFTY_SCANNER_VERSION == 'v141' && 'live' || 'shadow' }}
+      STATE_FILE: ${{ format('state/market_state_v141_{0}.json', vars.NIFTY_SCANNER_VERSION == 'v141' && 'live' || 'shadow') }}
+      V141_MAX_DEBIT_INR: ${{ vars.V141_MAX_DEBIT_INR }}
+      V141_MAX_PREMIUM_LOSS_INR: ${{ vars.V141_MAX_PREMIUM_LOSS_INR }}
+      NOTIFICATION_CLAIM_TOKEN: ${{ github.run_id }}:${{ github.run_attempt }}:v141
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      OPERATION: ${{ inputs.routed && 'scan' || inputs.operation }}
     steps:
-      - name: Checkout default branch (required for state consistency)
-        uses: actions/checkout@v6
+      - uses: actions/checkout@v6
         with:
           ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 0
-          persist-credentials: true
-
-      - name: Verify runner is at the default branch
-        id: runner_branch
-        env:
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Verify release, branch and reference handoff
+        id: release
         shell: bash
         run: |
           set -euo pipefail
+          test "$(python market_scanner.py --version)" = "141.0.0"
+          python -m py_compile market_scanner.py
           test "$(git branch --show-current)" = "$DEFAULT_BRANCH"
           git fetch origin "$DEFAULT_BRANCH"
           test "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)"
-
-      - name: Python 3.11
-        uses: actions/setup-python@v6
-        with:
-          python-version: '3.11'
-
-      - name: Verify the scanner release and compile the runtime
-        id: release_check
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(python market_scanner.py --version)" = "140.0.0"
-          python -m py_compile market_scanner.py
-          python - <<'PY'
+          if [[ "$V141_MODE" == live && "$OPERATION" == scan ]]; then
+            python - <<'PY'
           import json
           from pathlib import Path
-          path = Path("state/market_state_v141_live.json")
-          if path.exists():
-              state = json.loads(path.read_text())
-              if state["position"] or any(item["status"] in {"PENDING", "CLAIMED", "DELIVERY_UNCERTAIN"} for item in state["outbox"]):
-                  raise SystemExit("v141 reference position or unresolved outbox blocks v140")
+          old = json.loads(Path("state/market_state_v120_3.json").read_text())
+          if old["position"] or any(item["status"] in {"PENDING", "CLAIMED", "DELIVERY_UNCERTAIN"} for item in old["outbox"]):
+              raise SystemExit("v140 reference position or unresolved outbox blocks live v141 handoff")
           PY
-
-      - name: Initialize only after manual verified flat-state selection
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'initialize_flat' }}
-        env:
-          MANUAL_FLAT_CONFIRMED: '1'
-        run: python market_scanner.py --initialize-flat
-
-      - name: Non-destructive migration (destination must not exist)
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'migrate_state' }}
-        env:
-          SOURCE_STATE: ${{ inputs.source_state }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          test -n "$SOURCE_STATE"
-          python market_scanner.py --migrate-state "$SOURCE_STATE"
-
-      - name: Operator-verified reference lock reconciliation
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'reconcile_flat' }}
-        env:
-          MANUAL_FLAT_CONFIRMED: '1'
-          POSITION_ID: ${{ inputs.position_id }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          test -n "$POSITION_ID"
-          python market_scanner.py --reconcile-flat "$POSITION_ID"
-
-      - name: Operator-verified alert requeue (never automatic for uncertain SMTP)
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'requeue_alert' }}
-        env:
-          MANUAL_ALERT_UNDELIVERED_CONFIRMED: '1'
-          ALERT_ID: ${{ inputs.alert_id }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          test -n "$ALERT_ID"
-          python market_scanner.py --requeue-alert "$ALERT_ID"
-
-      - name: Scan closed candles, match 3-minute OI, and claim actionable alerts
-        id: scan_run
-        if: ${{ github.event_name == 'repository_dispatch' || inputs.operation == 'scan' }}
-        env:
-          UPSTOX_ANALYTICS_TOKEN: ${{ secrets.UPSTOX_ANALYTICS_TOKEN }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          python market_scanner.py --scan-and-claim
-
-      # PHASE 1: commit/push evidence and claims before even considering SMTP.
-      - name: Persist state, journal, and recordings (fail closed on concurrent writes)
-        id: persist_scan
-        if: ${{ always() && steps.runner_branch.outcome == 'success' && steps.release_check.outcome == 'success' }}
-        env:
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-        shell: bash
-        run: |
-          set -euo pipefail
+          fi
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          if [[ -f "$STATE_FILE" ]]; then git add -f -- "$STATE_FILE"; fi
-          shopt -s nullglob
-          audits=("$AUDIT_DIR"/market_scan_v140_*.jsonl)
-          if (( ${#audits[@]} )); then git add -f -- "${audits[@]}"; fi
-          if [[ -d "$AUDIT_DIR/inputs_v140" ]]; then git add -f -- "$AUDIT_DIR/inputs_v140"; fi
-          if ! git diff --cached --quiet; then
-            git fetch origin "$DEFAULT_BRANCH"
-            test "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)" || {
-              echo 'Concurrent branch update: refusing rebase of authoritative trading state' >&2
-              exit 1
-            }
-            git commit -m 'Persist v140 market evidence, position state and email claims'
-            git push origin "HEAD:${DEFAULT_BRANCH}"
-          fi
 
-      # PHASE 2: mark any claims DELIVERY_UNCERTAIN and COMMIT that to remote
-      # BEFORE the first SMTP socket. A crash cannot create automatic duplicate mail.
-      - name: Arm actionable email events, without connecting to SMTP
-        id: arm
-        if: ${{ always() && steps.persist_scan.outcome == 'success' && (github.event_name == 'repository_dispatch' || inputs.operation == 'scan') }}
-        run: python market_scanner.py --arm-delivery
-
-      - name: Persist armed SMTP uncertainty BEFORE sending
-        id: persist_arm
-        if: ${{ always() && steps.arm.outcome == 'success' }}
+      - name: Run v141
+        id: run
         env:
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          UPSTOX_ANALYTICS_TOKEN: ${{ secrets.UPSTOX_ANALYTICS_TOKEN }}
+          VERIFIED_ID: ${{ inputs.verified_id }}
         shell: bash
         run: |
           set -euo pipefail
-          git add -f -- "$STATE_FILE"
+          case "$OPERATION" in
+            preopen) python market_scanner.py --preopen ;;
+            scan) python market_scanner.py --scan ;;
+            reconcile_flat) MANUAL_FLAT_CONFIRMED=1 python market_scanner.py --reconcile-flat "$VERIFIED_ID" ;;
+            requeue_alert) MANUAL_ALERT_UNDELIVERED_CONFIRMED=1 python market_scanner.py --requeue-alert "$VERIFIED_ID" ;;
+            *) exit 1 ;;
+          esac
+
+      - name: Persist v141 state and audit before SMTP
+        id: persisted
+        if: ${{ always() && steps.release.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f "$STATE_FILE" ]]; then git add -f -- "$STATE_FILE"; fi
+          shopt -s nullglob
+          audits=(audit/market_scan_v141_"${V141_MODE}"_*.jsonl)
+          if (( ${#audits[@]} )); then git add -f -- "${audits[@]}"; fi
           if ! git diff --cached --quiet; then
-            git fetch origin "$DEFAULT_BRANCH"
-            test "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)" || exit 1
-            git commit -m 'Arm v140 SMTP events durably before network I/O'
-            git push origin "HEAD:${DEFAULT_BRANCH}"
+            git commit -m "Persist v141 $V141_MODE state and audit"
+            git push origin "HEAD:$DEFAULT_BRANCH"
           fi
 
-      - name: Deliver ONLY durably armed actionable events
-        id: deliver
-        if: ${{ always() && steps.persist_arm.outcome == 'success' }}
+      - name: Arm and persist delivery before SMTP
+        id: armed
+        if: ${{ always() && steps.run.outcome == 'success' && steps.persisted.outcome == 'success' && env.V141_MODE == 'live' && env.OPERATION == 'scan' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -f "$STATE_FILE" ]]; then exit 0; fi
+          python market_scanner.py --arm-delivery
+          git add -f -- "$STATE_FILE"
+          if ! git diff --cached --quiet; then
+            git commit -m "Arm v141 SMTP delivery"
+            git push origin "HEAD:$DEFAULT_BRANCH"
+          fi
+
+      - name: Deliver only durably armed alerts
+        id: delivered
+        if: ${{ always() && steps.armed.outcome == 'success' }}
         env:
           EMAIL_SENDER: ${{ secrets.EMAIL_SENDER }}
           EMAIL_RECEIVER: ${{ secrets.EMAIL_RECEIVER }}
           EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
           EMAIL_USERNAME: ${{ secrets.EMAIL_USERNAME }}
-          SMTP_HOST: smtp.gmail.com
-          SMTP_PORT: '465'
-        run: python market_scanner.py --deliver-armed
-
-      # PHASE 3: save SENT/UNCERTAIN outcome; uncertain items require an explicit
-      # mailbox review, not silent automatic retransmission.
-      - name: Persist SMTP outcomes even after delivery failure
-        if: ${{ always() && steps.persist_arm.outcome == 'success' && steps.deliver.outcome != 'skipped' }}
-        env:
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         shell: bash
         run: |
           set -euo pipefail
-          git add -f -- "$STATE_FILE"
-          if ! git diff --cached --quiet; then
-            git fetch origin "$DEFAULT_BRANCH"
-            test "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)" || exit 1
-            git commit -m 'Persist v140 SMTP accepted/uncertain outcomes'
-            git push origin "HEAD:${DEFAULT_BRANCH}"
-          fi
+          if [[ -f "$STATE_FILE" ]]; then python market_scanner.py --deliver-armed; fi
 
-  scan_v141:
-    needs: scan
-    if: ${{ !cancelled() && (github.event_name == 'repository_dispatch' || inputs.operation == 'scan') }}
-    uses: ./.github/workflows/v141.yml
-    with:
-      routed: true
-    secrets: inherit
+      - name: Persist SMTP outcome
+        if: ${{ always() && steps.delivered.outcome != 'skipped' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f "$STATE_FILE" ]]; then git add -f -- "$STATE_FILE"; fi
+          if ! git diff --cached --quiet; then
+            git commit -m "Persist v141 SMTP outcome"
+            git push origin "HEAD:$DEFAULT_BRANCH"
+          fi
