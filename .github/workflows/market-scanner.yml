@@ -35,6 +35,7 @@ concurrency:
 
 jobs:
   scan:
+    if: ${{ vars.NIFTY_SCANNER_VERSION != 'v141' || (github.event_name == 'workflow_dispatch' && inputs.operation != 'scan') }}
     runs-on: ubuntu-latest
     timeout-minutes: 12
     environment: Production
@@ -74,6 +75,15 @@ jobs:
           set -euo pipefail
           test "$(python market_scanner.py --version)" = "140.0.0"
           python -m py_compile market_scanner.py
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          path = Path("state/market_state_v141_live.json")
+          if path.exists():
+              state = json.loads(path.read_text())
+              if state["position"] or any(item["status"] in {"PENDING", "CLAIMED", "DELIVERY_UNCERTAIN"} for item in state["outbox"]):
+                  raise SystemExit("v141 reference position or unresolved outbox blocks v140")
+          PY
 
       - name: Initialize only after manual verified flat-state selection
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'initialize_flat' }}
@@ -200,3 +210,11 @@ jobs:
             git commit -m 'Persist v140 SMTP accepted/uncertain outcomes'
             git push origin "HEAD:${DEFAULT_BRANCH}"
           fi
+
+  scan_v141:
+    needs: scan
+    if: ${{ !cancelled() && (github.event_name == 'repository_dispatch' || inputs.operation == 'scan') }}
+    uses: ./.github/workflows/v141.yml
+    with:
+      routed: true
+    secrets: inherit

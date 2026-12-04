@@ -1,0 +1,139 @@
+name: NIFTY scanner v141
+
+on:
+  schedule:
+    - cron: '20 3 * * 1-5' # 08:50 IST, exchange calendar checked in the scanner
+  workflow_call:
+    inputs:
+      routed:
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: v141 scanner operation
+        type: choice
+        options: [scan, preopen, reconcile_flat, requeue_alert]
+        default: scan
+        required: true
+      verified_id:
+        description: Exact position or alert ID after broker or mailbox verification
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  scanner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    environment: Production
+    concurrency:
+      group: ${{ inputs.routed && format('nifty-v141-routed-{0}', github.run_id) || 'nifty-market-scanner' }}
+      cancel-in-progress: false
+    env:
+      V141_MODE: ${{ vars.NIFTY_SCANNER_VERSION == 'v141' && 'live' || 'shadow' }}
+      STATE_FILE: ${{ format('state/market_state_v141_{0}.json', vars.NIFTY_SCANNER_VERSION == 'v141' && 'live' || 'shadow') }}
+      V141_MAX_DEBIT_INR: ${{ vars.V141_MAX_DEBIT_INR }}
+      V141_MAX_PREMIUM_LOSS_INR: ${{ vars.V141_MAX_PREMIUM_LOSS_INR }}
+      NOTIFICATION_CLAIM_TOKEN: ${{ github.run_id }}:${{ github.run_attempt }}:v141
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      OPERATION: ${{ inputs.routed && 'scan' || github.event_name == 'schedule' && 'preopen' || inputs.operation }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Verify release, branch and reference handoff
+        id: release
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(python v141.py --version)" = "141.0.0"
+          python -m py_compile v141.py
+          test "$(git branch --show-current)" = "$DEFAULT_BRANCH"
+          git fetch origin "$DEFAULT_BRANCH"
+          test "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)"
+          if [[ "$V141_MODE" == live && "$OPERATION" == scan ]]; then
+            python - <<'PY'
+          import json
+          from pathlib import Path
+          old = json.loads(Path("state/market_state_v120_3.json").read_text())
+          if old["position"] or any(item["status"] in {"PENDING", "CLAIMED", "DELIVERY_UNCERTAIN"} for item in old["outbox"]):
+              raise SystemExit("v140 reference position or unresolved outbox blocks live v141 handoff")
+          PY
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+      - name: Run v141
+        id: run
+        env:
+          UPSTOX_ANALYTICS_TOKEN: ${{ secrets.UPSTOX_ANALYTICS_TOKEN }}
+          VERIFIED_ID: ${{ inputs.verified_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$OPERATION" in
+            preopen) python v141.py --preopen ;;
+            scan) python v141.py --scan ;;
+            reconcile_flat) MANUAL_FLAT_CONFIRMED=1 python v141.py --reconcile-flat "$VERIFIED_ID" ;;
+            requeue_alert) MANUAL_ALERT_UNDELIVERED_CONFIRMED=1 python v141.py --requeue-alert "$VERIFIED_ID" ;;
+            *) exit 1 ;;
+          esac
+
+      - name: Persist v141 state and audit before SMTP
+        id: persisted
+        if: ${{ always() && steps.release.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f "$STATE_FILE" ]]; then git add -f -- "$STATE_FILE"; fi
+          shopt -s nullglob
+          audits=(audit/market_scan_v141_"${V141_MODE}"_*.jsonl)
+          if (( ${#audits[@]} )); then git add -f -- "${audits[@]}"; fi
+          if ! git diff --cached --quiet; then
+            git commit -m "Persist v141 $V141_MODE state and audit"
+            git push origin "HEAD:$DEFAULT_BRANCH"
+          fi
+
+      - name: Arm and persist delivery before SMTP
+        id: armed
+        if: ${{ always() && steps.run.outcome == 'success' && steps.persisted.outcome == 'success' && env.V141_MODE == 'live' && env.OPERATION == 'scan' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -f "$STATE_FILE" ]]; then exit 0; fi
+          python v141.py --arm-delivery
+          git add -f -- "$STATE_FILE"
+          if ! git diff --cached --quiet; then
+            git commit -m "Arm v141 SMTP delivery"
+            git push origin "HEAD:$DEFAULT_BRANCH"
+          fi
+
+      - name: Deliver only durably armed alerts
+        id: delivered
+        if: ${{ always() && steps.armed.outcome == 'success' }}
+        env:
+          EMAIL_SENDER: ${{ secrets.EMAIL_SENDER }}
+          EMAIL_RECEIVER: ${{ secrets.EMAIL_RECEIVER }}
+          EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
+          EMAIL_USERNAME: ${{ secrets.EMAIL_USERNAME }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f "$STATE_FILE" ]]; then python v141.py --deliver-armed; fi
+
+      - name: Persist SMTP outcome
+        if: ${{ always() && steps.delivered.outcome != 'skipped' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f "$STATE_FILE" ]]; then git add -f -- "$STATE_FILE"; fi
+          if ! git diff --cached --quiet; then
+            git commit -m "Persist v141 SMTP outcome"
+            git push origin "HEAD:$DEFAULT_BRANCH"
+          fi
