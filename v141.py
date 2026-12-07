@@ -449,20 +449,42 @@ def new_setup(
     anchor: float,
     buffer: float,
     context_levels: list[Level],
+    confirmed_close: float,
     at: datetime,
     premise_at: datetime,
 ):
     stop = anchor - side * buffer
     if side * (trigger - stop) <= 0:
         return
-    obstacles = [
-        (zone.edge(-side), zone.name)
-        for zone in context_levels
-        if zone != level and side * (zone.edge(-side) - trigger) > buffer
-    ]
+    obstacles = []
+    for zone in context_levels:
+        if zone == level and kind == "RANGE_EDGE":
+            continue
+        near, far = zone.edge(-side), zone.edge(side)
+        if side * (confirmed_close - far) >= buffer:
+            continue
+        # Closing beyond the first edge of an OI zone still leaves the
+        # opposite edge in play until a close clears the entire zone.
+        objective = far if side * (confirmed_close - near) >= buffer else near
+        if side * (objective - trigger) > buffer:
+            obstacles.append((objective, zone.name))
     target, target_source = min(
         obstacles, key=lambda item: side * item[0], default=(None, None)
     )
+    confirmed_at, premise = at.isoformat(), premise_at.isoformat()
+    if any(
+        (
+            item["side"],
+            item["trigger"],
+            item["stop"],
+            item["target"],
+            item["confirmed_at"],
+            item["premise_at"],
+        )
+        == (side, trigger, stop, target, confirmed_at, premise)
+        for item in engine["setups"].values()
+    ):
+        return
     identity = f"{at.isoformat()}:{side}:{kind}:{level.name}:{trigger}"
     engine["setups"][identity] = {
         "id": identity,
@@ -473,8 +495,8 @@ def new_setup(
         "stop": stop,
         "target": target,
         "target_source": target_source,
-        "confirmed_at": at.isoformat(),
-        "premise_at": premise_at.isoformat(),
+        "confirmed_at": confirmed_at,
+        "premise_at": premise,
     }
 
 
@@ -683,6 +705,7 @@ def advance_price(
                             anchor,
                             buffer,
                             levels,
+                            bar.close,
                             at,
                             timestamp(pending["at"]),
                         )
@@ -728,6 +751,7 @@ def advance_price(
                         failure["anchor"],
                         buffer,
                         levels,
+                        bar.close,
                         at,
                         timestamp(failure["at"]),
                     )
@@ -759,6 +783,7 @@ def advance_price(
                         stop_anchor,
                         buffer,
                         levels,
+                        bar.close,
                         at,
                         probe.start + THREE,
                     )
@@ -915,6 +940,29 @@ def update_minutes(
     return parse_candles(state["minutes"], now) if cached else []
 
 
+def price_watch(engine: dict, spot: float, quote_at: datetime) -> dict | None:
+    """Report the most recent intact price break before the acceptance candle."""
+    candidates = []
+    for key, pending in engine["breaks"].items():
+        side = int(key.rsplit(":", 1)[1])
+        level = Level(**pending["level"])
+        trigger = level.edge(side)
+        distance = side * (spot - trigger)
+        age = quote_at - timestamp(pending["at"])
+        if timedelta(0) <= age <= 3 * THREE and distance > 0:
+            candidates.append((pending["at"], -distance, side, trigger, level.name))
+    if not candidates:
+        return None
+    at, _, side, trigger, level = max(candidates)
+    return {
+        "direction": "BULLISH" if side == 1 else "BEARISH",
+        "side": side,
+        "level": level,
+        "trigger": trigger,
+        "armed_at": at,
+    }
+
+
 def scan(
     state: dict,
     now: datetime,
@@ -1001,6 +1049,14 @@ def scan(
         results["decision"] = "WATCHING_LEVELS"
 
     blocking = results["decision"] != "WATCHING_LEVELS"
+    quote_at = timestamp(index_quotes[INDEX]["timestamp"]) if spot is not None else None
+    if spot is not None and results["decision"] in {"WATCHING_LEVELS", "DATA_LATE"}:
+        watch = price_watch(engine, spot, quote_at)
+        if watch:
+            watch["oi"] = oi_pressure(
+                state["samples"], grid, watch["trigger"], watch["side"], now, expiry
+            )
+            results["price_watch"] = watch
     eligible = []
     for setup in engine["setups"].values():
         if setup["id"] in engine["consumed"]:
@@ -1014,9 +1070,6 @@ def scan(
         )
         audit = {"setup": setup, "oi": oi, "risk": plan}
         results["evaluations"].append(audit)
-        quote_at = (
-            timestamp(index_quotes[INDEX]["timestamp"]) if spot is not None else None
-        )
         if engine["last_exit_at"] and timestamp(setup["premise_at"]) <= timestamp(
             engine["last_exit_at"]
         ):
@@ -1050,6 +1103,8 @@ def scan(
     if blocking or not eligible:
         if not blocking and results["evaluations"]:
             results["decision"] = "SETUPS_UNQUALIFIED"
+        elif not blocking and results.get("price_watch"):
+            results["decision"] = "WATCHING_PRICE_BREAK"
         return results
     if len({item["setup"]["side"] for item in eligible}) > 1:
         results["decision"] = "CONFLICTING_QUALIFIED_DIRECTIONS"

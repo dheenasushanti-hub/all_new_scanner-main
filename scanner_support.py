@@ -19,7 +19,6 @@ import math
 import os
 import time
 
-
 IST = timezone(timedelta(hours=5, minutes=30))
 
 
@@ -141,9 +140,11 @@ def parse_candles(raw: list, now: datetime) -> list[Candle]:
                     read_number(row[i], f"candle_{i}", positive=True)
                     for i in range(1, 5)
                 ),
-                read_number(row[5], "volume", nonnegative=True)
-                if len(row) > 5
-                else 0.0,
+                (
+                    read_number(row[5], "volume", nonnegative=True)
+                    if len(row) > 5
+                    else 0.0
+                ),
             )
         except (DataError, TypeError) as exc:
             raise DataError("Invalid OHLC row") from exc
@@ -336,9 +337,6 @@ class Upstox:
             for r in contracts
             if r.get("instrument_key") and r.get("strike_price") is not None
         }
-        metadata = {
-            r["instrument_key"]: r for r in contracts if r.get("instrument_key")
-        }
         result = []
         seen = set()
         for row in data:
@@ -359,96 +357,17 @@ class Upstox:
                     raise ProviderError("Contract identity mismatch")
                 seen.add(key)
                 market = option.get("market_data") or {}
-                greeks = option.get("option_greeks") or {}
                 try:
-                    oi = float(market["oi"]) if market.get("oi") is not None else None
-                    ltp = float(market.get("ltp") or 0)
-                    volume = float(market.get("volume") or 0)
-                    delta = (
-                        float(greeks["delta"])
-                        if greeks.get("delta") is not None
-                        else None
-                    )
-                    gamma = (
-                        float(greeks["gamma"])
-                        if greeks.get("gamma") is not None
-                        else None
-                    )
-                    theta = (
-                        float(greeks["theta"])
-                        if greeks.get("theta") is not None
-                        else None
-                    )
-                    vega = (
-                        float(greeks["vega"])
-                        if greeks.get("vega") is not None
-                        else None
-                    )
-                    iv = float(greeks["iv"]) if greeks.get("iv") is not None else None
-                    prev_oi = (
-                        float(market["prev_oi"])
-                        if market.get("prev_oi") is not None
-                        else None
-                    )
-                    chain_bid = float(market.get("bid_price") or 0)
-                    chain_ask = float(market.get("ask_price") or 0)
-                    chain_bid_qty = float(market.get("bid_qty") or 0)
-                    chain_ask_qty = float(market.get("ask_qty") or 0)
-                except (ValueError, TypeError):
-                    raise ProviderError("Invalid OI/greek data") from None
-                if not all(
-                    (
-                        math.isfinite(x) and x >= 0
-                        for x in (
-                            ltp,
-                            volume,
-                            chain_bid,
-                            chain_ask,
-                            chain_bid_qty,
-                            chain_ask_qty,
-                        )
-                    )
-                ):
-                    raise ProviderError("Invalid option chain values")
-                if oi is not None and (
-                    not math.isfinite(oi) or oi < 0 or not oi.is_integer()
-                ):
+                    oi = read_number(market.get("oi"), "live OI", nonnegative=True)
+                except DataError:
                     oi = None
-                if any(
-                    (
-                        x is not None and (not math.isfinite(x))
-                        for x in (delta, gamma, theta, vega, iv, prev_oi)
-                    )
-                ):
-                    raise ProviderError("Invalid option greek data")
-                lot = metadata[key].get("lot_size")
-                if (
-                    lot is None
-                    or not math.isfinite(float(lot))
-                    or float(lot) <= 0
-                    or (not float(lot).is_integer())
-                ):
-                    raise ProviderError("Missing or invalid live lot size")
                 result.append(
                     {
                         "instrument_key": key,
                         "expiry": expiry,
                         "strike": strike,
                         "side": side,
-                        "oi": oi,
-                        "ltp": ltp,
-                        "volume": volume,
-                        "delta": delta,
-                        "gamma": gamma,
-                        "theta": theta,
-                        "vega": vega,
-                        "iv": iv,
-                        "prev_oi": prev_oi,
-                        "lot_size": lot,
-                        "chain_bid": chain_bid,
-                        "chain_ask": chain_ask,
-                        "chain_bid_qty": chain_bid_qty,
-                        "chain_ask_qty": chain_ask_qty,
+                        "oi": oi if oi is not None and oi.is_integer() else None,
                     }
                 )
         # Upstox's chain supplies a spot reference and a much larger distant
@@ -484,29 +403,25 @@ class Upstox:
             if key not in keys or not stamp:
                 continue
             try:
-                price = float(q.get("last_price") or 0)
-                buys = (q.get("depth") or {}).get("buy") or []
-                sells = (q.get("depth") or {}).get("sell") or []
-                b = buys[0] if buys else {}
-                a = sells[0] if sells else {}
-                numeric = {
-                    name: float(q[name]) if q.get(name) is not None else None
-                    for name in ("oi", "average_price")
-                }
-                for name, value in numeric.items():
-                    if value is not None and (not math.isfinite(value)):
-                        numeric[name] = None
-                quoted = {
-                    "last_price": price,
-                    "bid": float(b.get("price") or 0),
-                    "bid_qty": float(b.get("quantity") or 0),
-                    "ask": float(a.get("price") or 0),
-                    "ask_qty": float(a.get("quantity") or 0),
-                }
-                if any((not math.isfinite(x) or x < 0 for x in quoted.values())):
-                    continue
-                out[key] = {**quoted, "timestamp": stamp, **numeric}
-            except (TypeError, ValueError):
+                if key == INDEX:
+                    quoted = {
+                        "last_price": read_number(
+                            q.get("last_price"), "last price", positive=True
+                        )
+                    }
+                else:
+                    depth = q.get("depth") or {}
+                    buys = depth.get("buy") or []
+                    sells = depth.get("sell") or []
+                    quoted = {}
+                    for field, levels in (("bid", buys), ("ask", sells)):
+                        price = (levels[0] or {}).get("price") if levels else None
+                        try:
+                            quoted[field] = read_number(price, field, positive=True)
+                        except DataError:
+                            quoted[field] = 0.0
+                out[key] = {**quoted, "timestamp": stamp}
+            except (AttributeError, DataError, TypeError):
                 continue
         return out
 
