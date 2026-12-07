@@ -150,20 +150,60 @@ class LevelsAndOI(unittest.TestCase):
         result = v.oi_pressure([old, latest], GRID, 25700, 1, now, EXPIRY)
         self.assertEqual(result["reason"], "MISSING_COMPARABLE_LEG")
 
-    def test_live_baseline_rejects_future_short_and_stale_samples(self):
+    def test_live_baseline_accepts_the_december_7_receipt_gap(self):
+        previous = v.timestamp("2026-12-07T10:01:01.517805+05:30")
+        now = v.timestamp("2026-12-07T10:03:55.306462+05:30")
+        result = v.oi_pressure(
+            [sample(previous), sample(now, put_delta=100)],
+            GRID,
+            25700,
+            1,
+            now,
+            EXPIRY,
+        )
+        self.assertEqual(result["status"], "CONFIRMED")
+        self.assertAlmostEqual(result["interval_seconds"], 173.788657)
+
+    def test_live_baseline_prefers_the_gap_closest_to_three_minutes(self):
+        now = OPEN + 5 * v.MINUTE
+        samples = [sample(now - timedelta(seconds=age)) for age in (215, 174, 150)]
+        result = v.oi_pressure(
+            samples + [sample(now, put_delta=100)], GRID, 25700, 1, now, EXPIRY
+        )
+        self.assertEqual(result["interval_seconds"], 174)
+
+    def test_live_baseline_rejects_gaps_outside_the_window(self):
         now = OPEN + 3 * v.MINUTE
         latest = sample(now, put_delta=100)
-        self.assertEqual(
-            v.oi_pressure(
-                [sample(OPEN + timedelta(seconds=1)), latest],
-                GRID,
-                25700,
-                1,
-                now,
-                EXPIRY,
-            )["reason"],
-            "NO_BASELINE_AT_OR_BEFORE_THREE_MINUTES",
-        )
+        for interval in (149, 241, 360):
+            with self.subTest(interval=interval):
+                result = v.oi_pressure(
+                    [sample(now - timedelta(seconds=interval)), latest],
+                    GRID,
+                    25700,
+                    1,
+                    now,
+                    EXPIRY,
+                )
+                self.assertEqual(
+                    result["reason"], "NO_BASELINE_IN_150_240_SECOND_WINDOW"
+                )
+                self.assertEqual(result["closest_prior_gap_seconds"], interval)
+        for interval in (150, 240):
+            with self.subTest(interval=interval):
+                result = v.oi_pressure(
+                    [sample(now - timedelta(seconds=interval)), latest],
+                    GRID,
+                    25700,
+                    1,
+                    now,
+                    EXPIRY,
+                )
+                self.assertEqual(result["status"], "CONFIRMED")
+
+    def test_stale_current_sample_cannot_trigger(self):
+        now = OPEN + 3 * v.MINUTE
+        latest = sample(now, put_delta=100)
         self.assertEqual(
             v.oi_pressure(
                 [sample(OPEN), latest],

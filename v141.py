@@ -291,21 +291,36 @@ def oi_pressure(
     if current is None:
         return {"status": "OI_UNAVAILABLE", "reason": "NO_FRESH_SNAPSHOT"}
     current_at = timestamp(current["at"])
-    previous = max(
-        (
-            s
-            for s in samples
-            if s["expiry"] == expiry
-            and 180 <= (current_at - timestamp(s["at"])).total_seconds() <= 240
-        ),
-        key=lambda s: s["at"],
+    prior_samples = [
+        ((current_at - timestamp(s["at"])).total_seconds(), s)
+        for s in samples
+        if s["expiry"] == expiry and timestamp(s["at"]) < current_at
+    ]
+    # Dispatch and provider latency vary between runs. Compare the closest
+    # observed interval to three minutes within the agreed tolerance.
+    matched = min(
+        (pair for pair in prior_samples if 150 <= pair[0] <= 240),
+        key=lambda pair: (abs(pair[0] - 180), -pair[0]),
         default=None,
     )
-    if previous is None:
+    if matched is None:
+        closest = min(
+            prior_samples,
+            key=lambda pair: abs(pair[0] - 180),
+            default=None,
+        )
         return {
             "status": "OI_UNAVAILABLE",
-            "reason": "NO_BASELINE_AT_OR_BEFORE_THREE_MINUTES",
+            "reason": "NO_BASELINE_IN_150_240_SECOND_WINDOW",
+            "current_at": current["at"],
+            "closest_prior_gap_seconds": closest[0] if closest else None,
         }
+    interval, previous = matched
+    timing = {
+        "baseline_at": previous["at"],
+        "current_at": current["at"],
+        "interval_seconds": interval,
+    }
     rows, baseline, net, aligned = [], 0, 0, 0
     for offset, weight in ((-1, 1), (0, 2), (1, 1)):
         strike = grid[index + offset]
@@ -319,6 +334,7 @@ def oi_pressure(
                     "reason": "MISSING_COMPARABLE_LEG",
                     "strike": strike,
                     "side": contract_side,
+                    **timing,
                 }
             baseline += weight * before[1]
             row[contract_side] = after[1] - before[1]
@@ -327,15 +343,14 @@ def oi_pressure(
         net += weight * directional
         rows.append(row)
     if baseline == 0:
-        return {"status": "OI_UNAVAILABLE", "reason": "ZERO_BASELINE"}
+        return {"status": "OI_UNAVAILABLE", "reason": "ZERO_BASELINE", **timing}
     return {
         "status": (
             "CONFIRMED" if net * 200 >= baseline and aligned >= 2 else "OI_NOT_ALIGNED"
         ),
         "pressure": net / baseline,
         "aligned_strikes": aligned,
-        "baseline_at": previous["at"],
-        "current_at": current["at"],
+        **timing,
         "deltas": rows,
     }
 
