@@ -50,20 +50,6 @@ DATA_ERRORS = (ScannerError, ValueError, KeyError, TypeError, OSError)
 
 
 @dataclass(frozen=True)
-class Limits:
-    debit: float | None
-    premium_loss: float | None
-
-    @classmethod
-    def from_env(cls):
-        def amount(name):
-            value = os.environ.get(name)
-            return read_number(value, name, positive=True) if value else None
-
-        return cls(amount("V141_MAX_DEBIT_INR"), amount("V141_MAX_PREMIUM_LOSS_INR"))
-
-
-@dataclass(frozen=True)
 class Level:
     name: str
     low: float
@@ -396,7 +382,7 @@ def strike_candidates(
 
 
 def choose_contract(
-    choices: list[dict], quotes: dict, now: datetime, limits: Limits
+    choices: list[dict], quotes: dict, now: datetime
 ) -> tuple[dict | None, list[dict]]:
     evaluated = []
     for choice in choices:
@@ -416,16 +402,7 @@ def choose_contract(
         spread = (ask - bid) / ((ask + bid) / 2)
         lot = contract["lot_size"]
         item.update(bid=bid, ask=ask, relative_spread=spread, debit=ask * lot)
-        if spread < 0 or spread > 0.03:
-            item["reason"] = "SPREAD_OUTSIDE_LIMIT"
-        elif limits.debit is None or limits.premium_loss is None:
-            item["reason"] = "RISK_BUDGET_UNCONFIGURED"
-        elif item["debit"] > limits.debit:
-            item["reason"] = "DEBIT_ABOVE_BUDGET"
-        elif (ask - bid) * lot >= limits.premium_loss:
-            item["reason"] = "SPREAD_CONSUMES_PREMIUM_LOSS_BUDGET"
-        else:
-            item["reason"] = "ELIGIBLE"
+        item["reason"] = "ELIGIBLE" if 0 <= spread <= 0.03 else "SPREAD_OUTSIDE_LIMIT"
     eligible = [item for item in evaluated if item["reason"] == "ELIGIBLE"]
     return (
         min(
@@ -875,11 +852,6 @@ def manage(
         expected_bar += MINUTE
     if spot is not None and side * (spot - p["stop"]) <= 0:
         return closes_position(state, now, "STRUCTURAL_STOP", spot, bid)
-    if (
-        bid is not None
-        and (p["entry_ask"] - bid) * p["lot_size"] >= p["premium_loss_limit"]
-    ):
-        return closes_position(state, now, "PREMIUM_LOSS_LIMIT", spot, bid)
     if spot is not None and side * (spot - p["t1"]) >= 0:
         return closes_position(state, now, "FIRST_OBJECTIVE", spot, bid)
     context = state["engine"]["context"]
@@ -954,7 +926,6 @@ def scan(
     sample: dict | None,
     index_quotes: dict,
     fetch_quotes: Callable,
-    limits: Limits,
     expected: datetime,
 ) -> dict:
     roll_session(state, now.date())
@@ -1011,7 +982,6 @@ def scan(
             "POSITION_MONITORING_DEGRADED"
             if managing.get("candle_gap")
             or not managing.get("index_quote_available", True)
-            or not managing.get("premium_quote_available", True)
             else "POSITION_OPEN"
         )
     elif now < opens or now >= min(day_time(now, 15, 5), deadline - 10 * MINUTE):
@@ -1092,7 +1062,7 @@ def scan(
         option_quotes = fetch_quotes(keys)
     except DATA_ERRORS:
         option_quotes = {}
-    selected, evaluated = choose_contract(choices, option_quotes, now, limits)
+    selected, evaluated = choose_contract(choices, option_quotes, now)
     results["strike_checks"] = evaluated
     if not selected:
         results["decision"] = "NO_ELIGIBLE_CONTRACT"
@@ -1110,7 +1080,6 @@ def scan(
         "opened_at": now.isoformat(),
         "through": now.isoformat(),
         "initial_risk": plan["risk"],
-        "premium_loss_limit": limits.premium_loss,
         "scenario": setup["kind"],
         "setup": setup,
     }
@@ -1151,7 +1120,6 @@ def fetch_price(api: MarketData, now: datetime, expected: datetime) -> list:
 def run_market(
     state: dict,
     api: MarketData,
-    limits: Limits,
     preopen_only: bool,
     clock: Callable = lambda: datetime.now(IST),
 ) -> dict:
@@ -1296,7 +1264,6 @@ def run_market(
         sample,
         index,
         quotes,
-        limits,
         expected,
     )
     result["errors"] = errors
@@ -1473,13 +1440,11 @@ def main(argv=None) -> int:
                 event.pop("attempted_at", None)
                 result = {"decision": "OPERATOR_REQUEUED_ALERT", "event": event["id"]}
             else:
-                limits = Limits.from_env()
                 if mode == "live" and not args.preopen and not token:
                     raise ScannerError("NOTIFICATION_CLAIM_TOKEN_MISSING")
                 result = run_market(
                     state,
                     MarketData(os.environ.get("UPSTOX_ANALYTICS_TOKEN", "")),
-                    limits,
                     args.preopen,
                 )
                 if mode == "live" and not args.preopen:

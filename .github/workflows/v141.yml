@@ -33,8 +33,6 @@ jobs:
     env:
       V141_MODE: ${{ vars.NIFTY_SCANNER_VERSION == 'v141' && 'live' || 'shadow' }}
       STATE_FILE: ${{ format('state/market_state_v141_{0}.json', vars.NIFTY_SCANNER_VERSION == 'v141' && 'live' || 'shadow') }}
-      V141_MAX_DEBIT_INR: ${{ vars.V141_MAX_DEBIT_INR }}
-      V141_MAX_PREMIUM_LOSS_INR: ${{ vars.V141_MAX_PREMIUM_LOSS_INR }}
       NOTIFICATION_CLAIM_TOKEN: ${{ github.run_id }}:${{ github.run_attempt }}:v141
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       OPERATION: ${{ inputs.routed && 'scan' || inputs.operation }}
