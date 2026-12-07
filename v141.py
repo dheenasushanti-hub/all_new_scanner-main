@@ -32,7 +32,6 @@ from scanner_support import (
     arm_delivery,
     checked_quote,
     claim_outbox,
-    contiguous_tail,
     day_time,
     exact_minute,
     local_lock,
@@ -284,12 +283,11 @@ def oi_pressure(
     ]
     # Dispatch and provider latency vary between runs. Compare the closest
     # observed interval to three minutes within the agreed tolerance.
-    matched = min(
+    candidates = sorted(
         (pair for pair in prior_samples if 150 <= pair[0] <= 240),
         key=lambda pair: (abs(pair[0] - 180), -pair[0]),
-        default=None,
     )
-    if matched is None:
+    if not candidates:
         closest = min(
             prior_samples,
             key=lambda pair: abs(pair[0] - 180),
@@ -301,27 +299,47 @@ def oi_pressure(
             "current_at": current["at"],
             "closest_prior_gap_seconds": closest[0] if closest else None,
         }
-    interval, previous = matched
+    strikes = [(grid[index - 1], 1), (grid[index], 2), (grid[index + 1], 1)]
+    legs = [
+        (strike, side_name, f"{float(strike)}:{side_name}")
+        for strike, _ in strikes
+        for side_name in ("CE", "PE")
+    ]
+    for interval, previous in candidates:
+        missing_leg = next(
+            (
+                (strike, side_name)
+                for strike, side_name, key in legs
+                if key not in current["legs"]
+                or key not in previous["legs"]
+                or previous["legs"][key][0] != current["legs"][key][0]
+            ),
+            None,
+        )
+        if missing_leg is None:
+            break
+    else:
+        strike, side_name = missing_leg
+        return {
+            "status": "OI_UNAVAILABLE",
+            "reason": "MISSING_COMPARABLE_LEG",
+            "strike": strike,
+            "side": side_name,
+            "baseline_at": previous["at"],
+            "current_at": current["at"],
+            "interval_seconds": interval,
+        }
     timing = {
         "baseline_at": previous["at"],
         "current_at": current["at"],
         "interval_seconds": interval,
     }
     rows, baseline, net, aligned = [], 0, 0, 0
-    for offset, weight in ((-1, 1), (0, 2), (1, 1)):
-        strike = grid[index + offset]
+    for strike, weight in strikes:
         row = {"strike": strike}
         for contract_side in ("CE", "PE"):
             key = f"{float(strike)}:{contract_side}"
-            before, after = previous["legs"].get(key), current["legs"].get(key)
-            if not before or not after or before[0] != after[0]:
-                return {
-                    "status": "OI_UNAVAILABLE",
-                    "reason": "MISSING_COMPARABLE_LEG",
-                    "strike": strike,
-                    "side": contract_side,
-                    **timing,
-                }
+            before, after = previous["legs"][key], current["legs"][key]
             baseline += weight * before[1]
             row[contract_side] = after[1] - before[1]
         directional = side * (row["PE"] - row["CE"])
@@ -940,6 +958,18 @@ def update_minutes(
     return parse_candles(state["minutes"], now) if cached else []
 
 
+def decision_close(opens: datetime, through: datetime) -> datetime:
+    return opens + max(0, (through - opens) // THREE) * THREE
+
+
+def missing_decision_minutes(
+    starts: set[datetime], through: datetime
+) -> list[datetime]:
+    return [
+        through - n * MINUTE for n in (3, 2, 1) if through - n * MINUTE not in starts
+    ]
+
+
 def price_watch(engine: dict, spot: float, quote_at: datetime) -> dict | None:
     """Report the most recent intact price break before the acceptance candle."""
     candidates = []
@@ -977,6 +1007,7 @@ def scan(
     expected: datetime,
 ) -> dict:
     roll_session(state, now.date())
+    expected = decision_close(opens, expected)
     engine = state["engine"]
     map_data = state["map"]
     price_error = None
@@ -1005,6 +1036,11 @@ def scan(
         else {}
     )
     managing = manage(state, bars, position_quotes, spot, now, deadline)
+    missing = (
+        missing_decision_minutes({bar.start for bar in bars}, expected)
+        if expected > opens
+        else []
+    )
     results = {
         "version": VERSION,
         "at": now.isoformat(),
@@ -1016,6 +1052,7 @@ def scan(
         "spot": spot,
         "data_through": (bars[-1].start + MINUTE).isoformat() if bars else None,
         "expected_through": expected.isoformat(),
+        "missing_candle_starts": [at.isoformat() for at in missing],
         "position_action": managing,
         "armed_breaks": list(engine["breaks"].values()),
         "evaluations": [],
@@ -1034,12 +1071,9 @@ def scan(
         )
     elif now < opens or now >= min(day_time(now, 15, 5), deadline - 10 * MINUTE):
         results["decision"] = "OUTSIDE_ENTRY_WINDOW"
-    elif (
-        price_error
-        or not bars
-        or bars[-1].start + MINUTE < expected
-        or len(contiguous_tail(bars)) < 3
-    ):
+    elif expected == opens:
+        results["decision"] = "COLLECTING_OPENING_BASELINE"
+    elif price_error or missing:
         results["decision"] = "DATA_LATE"
     elif not map_data or map_data["expiry"] != expiry:
         results["decision"] = "OPENING_MAP_UNAVAILABLE"
@@ -1155,21 +1189,26 @@ def scan(
     return results
 
 
-def fetch_price(api: MarketData, now: datetime, expected: datetime) -> list:
-    cached = []
+def fetch_price(
+    api: MarketData, now: datetime, expected: datetime | None, cached: list
+) -> tuple[list, str | None]:
+    received = {}
+    starts = {timestamp(row[0]) for row in cached}
+    error = None
     for attempt in range(2):
         try:
-            rows = api.candles()
-            candles = parse_candles(rows, now)
-            if not cached or candles[-1].start > parse_candles(cached, now)[-1].start:
-                cached = rows
-            if candles[-1].start + MINUTE >= expected:
-                return rows
-        except DATA_ERRORS:
-            pass
+            for bar in parse_candles(api.candles(), now):
+                received[bar.start] = serialize_bar(bar)
+            error = None
+        except DATA_ERRORS as exc:
+            error = str(exc)
+        if expected is None or not missing_decision_minutes(
+            starts | received.keys(), expected
+        ):
+            break
         if attempt == 0:
             time.sleep(1)
-    return cached
+    return list(received.values()), error
 
 
 def run_market(
@@ -1263,8 +1302,7 @@ def run_market(
             "opening_map": state["map"],
             "errors": errors,
         }
-    expected = exact_minute(started - timedelta(seconds=1))
-    raw = fetch_price(api, started, expected)
+    expected = decision_close(opens, started - timedelta(seconds=1))
     if expiry:
         try:
             chain_started = clock()
@@ -1275,6 +1313,11 @@ def run_market(
             sample = make_sample(chain, expiry, received)
         except DATA_ERRORS as exc:
             errors["live_oi"] = str(exc)
+    raw, candle_error = fetch_price(
+        api, clock(), expected if expected > opens else None, state["minutes"]
+    )
+    if candle_error:
+        errors["candles"] = candle_error
 
     quote_cache = {}
 
