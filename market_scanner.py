@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""NIFTY v142 price-led reference scanner. Python 3.11, standard library only."""
+"""NIFTY v143 price-led reference scanner. Python 3.11, standard library only."""
 
 from __future__ import annotations
 
@@ -26,12 +26,12 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
-VERSION = "142.0.0"
+VERSION = "143.0.0"
 IST = timezone(timedelta(hours=5, minutes=30))
 INDEX = "NSE_INDEX|Nifty 50"
 MINUTE = timedelta(minutes=1)
 THREE = 3 * MINUTE
-ALERT_KINDS = {"ENTRY", "EXIT"}
+ALERT_KINDS = {"ENTRY", "T1", "T2", "EXIT"}
 
 
 class ScannerError(RuntimeError):
@@ -159,10 +159,6 @@ def parse_candles(raw: list, now: datetime) -> list[Candle]:
     return ordered
 
 
-def bar_end(bar: Candle, duration: int = 1) -> datetime:
-    return bar.start + duration * MINUTE
-
-
 def aggregate(
     bars: list[Candle], duration: int, session_open: datetime
 ) -> list[Candle]:
@@ -187,34 +183,6 @@ def aggregate(
     ]
 
 
-@dataclass(frozen=True)
-class Swing:
-    price: float
-    at: datetime
-    known_at: datetime
-
-
-def swings(
-    bars: list[Candle], side: int, duration: int = 1, left: int = 2, right: int = 1
-) -> list[Swing]:
-    result = []
-    for index in range(left, len(bars) - right):
-        bar = bars[index]
-        group = bars[index - left : index + right + 1]
-        if any(
-            b.start != group[0].start + k * duration * MINUTE
-            for k, b in enumerate(group)
-        ):
-            continue
-        values = [side * (b.low if side == 1 else b.high) for b in group]
-        # Resolve flat extrema once, at the first occurrence.
-        if values.index(min(values)) == left and values[left] < min(values[left + 1 :]):
-            result.append(
-                Swing(side * values[left], bar.start, bar_end(group[-1], duration))
-            )
-    return result
-
-
 class Upstox:
 
     def __init__(self, token: str):
@@ -222,7 +190,9 @@ class Upstox:
             raise ProviderError("UPSTOX_ANALYTICS_TOKEN missing or invalid")
         self._token = token
 
-    def get(self, path: str, params: dict | None = None):
+    def get(
+        self, path: str, params: dict | None = None, *, timeout: int = 7, attempts: int = 2
+    ):
         url = (
             "https://api.upstox.com"
             + path
@@ -236,9 +206,9 @@ class Upstox:
                 "User-Agent": f"nifty-scanner/{VERSION}",
             },
         )
-        for attempt in range(2):
+        for attempt in range(attempts):
             try:
-                with urlopen(req, timeout=7) as r:
+                with urlopen(req, timeout=timeout) as r:
 
                     def reject_constant(value):
                         raise ValueError("Invalid numeric JSON")
@@ -256,12 +226,12 @@ class Upstox:
                     )
                 return obj["data"]
             except HTTPError as e:
-                if e.code in (429, 500, 502, 503, 504) and attempt < 1:
+                if e.code in (429, 500, 502, 503, 504) and attempt + 1 < attempts:
                     time.sleep(1 + attempt)
                     continue
                 raise ProviderError(f"Upstox request failed HTTP {e.code}") from None
             except (URLError, TimeoutError, OSError, ValueError):
-                if attempt < 1:
+                if attempt + 1 < attempts:
                     time.sleep(1 + attempt)
                     continue
                 raise ProviderError(
@@ -321,7 +291,8 @@ class Upstox:
 
     def chain(self, expiry: str, contracts: list[dict]):
         data = self.get(
-            "/v2/option/chain", {"instrument_key": INDEX, "expiry_date": expiry}
+            "/v2/option/chain", {"instrument_key": INDEX, "expiry_date": expiry},
+            timeout=3, attempts=1,
         )
         if not isinstance(data, list) or not data:
             raise ProviderError("Empty option chain")
@@ -359,7 +330,15 @@ class Upstox:
                     oi = read_number(market.get("oi"), "live OI", nonnegative=True)
                 except (AttributeError, DataError):
                     oi = None
+                prices = {}
+                if isinstance(market, dict):
+                    for source, name in (("bid_price", "bid"), ("ask_price", "ask")):
+                        try:
+                            prices[name] = read_number(market.get(source), name, positive=True)
+                        except DataError:
+                            prices[name] = None
                 result[key] = {
+                    **prices,
                     "instrument_key": key,
                     "expiry": expiry,
                     "strike": strike,
@@ -507,6 +486,7 @@ def opening_map(
                     "price": strike,
                     "side": side,
                     "role": role,
+                    "opening_oi": opening.get(key),
                     "closing_oi": closing[key],
                     "change": change,
                 }
@@ -545,6 +525,7 @@ def opening_map(
         "session": prior.start.date().isoformat(),
         "expiry": expiry,
         "source_at": source_at.isoformat(),
+        "strike_step": min((b - a for a, b in zip(grid, grid[1:])), default=50.0),
         "prior": serialize_bar(prior),
         "levels": levels,
         "scores": scores,
@@ -666,154 +647,161 @@ def minutes_for(through: datetime) -> set[datetime]:
 def price_event(
     bars: list[Candle], opens: datetime, through: datetime, mapping: dict | None
 ) -> tuple[dict, dict | None]:
-    """Walk completed candles in event time, using only swings known before each bar."""
-    threes = aggregate(bars, 3, opens)
-    highs = swings(threes, -1, duration=3, left=1)
-    lows = swings(threes, 1, duration=3, left=1)
+    """Replay closed candles causally. Extremes describe trend; closes confirm level events."""
+    threes = [bar for bar in aggregate(bars, 3, opens) if bar.start + THREE <= through]
     fixed = market_levels(mapping)
-    bias, protected = 0, None
-    context, event = {"state": "COLLECTING_OPENING_BASELINE"}, None
-    for i, bar in enumerate(threes):
-        closed_at = bar.start + THREE
-        if closed_at > through:
-            break
-        previous = threes[i - 1] if i else None
-        if (previous and previous.start + THREE != bar.start) or (
-            not previous and bar.start != opens
-        ):
-            bias, protected = 0, None
-            context, event = {
-                "state": "DATA_GAP",
-                "through": closed_at.isoformat(),
-            }, None
-            continue
-        known_highs = [s.price for s in highs if s.known_at <= bar.start]
-        known_lows = [s.price for s in lows if s.known_at <= bar.start]
-        if bias and bias * (bar.close - protected) <= 0:
-            bias, protected = 0, None
-        levels = list(fixed)
-        for prices, role, label in (
-            (known_highs, "RESISTANCE", "SWING_HIGH"),
-            (known_lows, "SUPPORT", "SWING_LOW"),
-        ):
-            if prices:
-                levels.append(Level(prices[-1], role, label))
-        previous_close = (
-            previous.close
-            if previous
-            else (mapping["prior"][4] if mapping else bar.open)
-        )
-        market_moves = {1: [], -1: []}
-        for level in levels:
-            price = level.price
-            side = 1 if level.role == "RESISTANCE" else -1
-            adverse = bar.low if side == 1 else bar.high
-            adverse_reversal = bar.high if side == 1 else bar.low
-            opposite = -side
-            if side * (previous_close - price) <= 0 < side * (bar.close - price) and (
-                previous or side * (adverse - price) >= 0
-            ):
-                market_moves[side].append((level, "BREAK", None))
-            elif previous and (
-                opposite * (bar.close - price) > 0
-                and (
-                    opposite * (previous_close - price) <= 0
-                    or opposite * (adverse_reversal - price) < 0
-                )
-            ):
-                # When the preceding candle was outside the level, include its
-                # extreme as part of the failed break.
-                if opposite * (previous_close - price) <= 0:
-                    adverse_reversal = (
-                        max(previous.high, bar.high)
-                        if side == 1
-                        else min(previous.low, bar.low)
-                    )
-                market_moves[opposite].append((level, "REVERSAL", adverse_reversal))
-
-        sides = [side for side in (1, -1) if market_moves[side]]
+    step = (mapping or {}).get("strike_step", 50.0)
+    zone_width, retreat = step / 2, step / 4
+    fixed = list({(level.price, level.role): level for level in reversed(fixed)}.values())
+    tests = {}
+    flipped = set()
+    previous = None
+    context, signal = {"state": "COLLECTING_OPENING_BASELINE"}, None
+    bias = 0
+    for bar in threes:
+        at = bar.start + THREE
+        if bar.start != (previous.start + THREE if previous else opens):
+            return {"state": "DATA_GAP", "through": at.isoformat()}, None
+        prior = (mapping or {}).get("prior")
+        previous_close = previous.close if previous else prior[4] if prior else None
+        high_break = bar.high > previous.high if previous else bool(prior and bar.high > prior[2])
+        low_break = bar.low < previous.low if previous else bool(prior and bar.low < prior[3])
+        if high_break and not low_break:
+            bias = 1
+        elif low_break and not high_break:
+            bias = -1
         context = {
-            "state": (
-                "BULLISH" if bias == 1 else "BEARISH" if bias == -1 else "SIDEWAYS"
-            ),
-            "through": closed_at.isoformat(),
-            "protected_swing": protected,
-            "attempted_levels": sorted(
-                {
-                    level.price
-                    for level in levels
-                    if (
-                        level.role == "RESISTANCE"
-                        and bar.high > level.price >= bar.close
-                    )
-                    or (level.role == "SUPPORT" and bar.low < level.price <= bar.close)
-                }
-            ),
-        }
-        event = None
-        if len(sides) > 1:
-            context["state"] = "WHIPSAW"
-            continue
-        if not sides:
-            continue
-        side = sides[0]
-        items = market_moves[side]
-        # A close through several levels is one move. Use the last crossed
-        # level in that direction, preferring a mapped level on a price tie.
-        level, kind, probe = max(
-            items,
-            key=lambda item: (
-                side * item[0].price,
-                item[1] == "REVERSAL",
-                item[0] in fixed,
-            ),
-        )
-        if kind == "REVERSAL":
-            stop = probe
-            scenario = "BEARISH_TO_BULLISH" if side == 1 else "BULLISH_TO_BEARISH"
-        else:
-            swings_for_stop = known_lows if side == 1 else known_highs
-            adverse = bar.low if side == 1 else bar.high
-            anchors = [adverse, *swings_for_stop[-1:]]
-            stop = max(
-                (p for p in anchors if side * (level.price - p) > 0),
-                key=lambda p: side * p,
-                default=level.price,
-            )
-            if side * (bar.close - stop) <= 0:
-                continue
-            scenario = "CONTINUOUS_BULLISH" if side == 1 else "CONTINUOUS_BEARISH"
-        opposite_role = "RESISTANCE" if side == 1 else "SUPPORT"
-        targets = [
-            x
-            for x in fixed
-            if x.role == opposite_role and side * (x.price - bar.close) > 0
-        ]
-        if not targets:
-            targets = [
-                x
-                for x in levels
-                if x.role == opposite_role and side * (x.price - bar.close) > 0
-            ]
-        target = min(targets, key=lambda item: side * item.price, default=None)
-        bias, protected = side, stop
-        context.update(state=scenario, protected_swing=stop)
-        event = {
-            "id": f"{closed_at.isoformat()}:{side}",
-            "at": closed_at.isoformat(),
-            "scenario": scenario,
-            "side": side,
-            "level": level.price,
-            "level_label": level.label,
+            "state": {1: "BULLISH", -1: "BEARISH", 0: "SIDEWAYS"}[bias],
+            "through": at.isoformat(),
+            "higher_high": high_break,
+            "lower_low": low_break,
+            "high": bar.high,
+            "low": bar.low,
             "close": bar.close,
-            "crossed_levels": sorted({item[0].price for item in items}),
-            "invalidation": stop,
-            "target": target.price if target else None,
-            "target_label": target.label if target else None,
+            "tests": [],
         }
-    if not event or timestamp(event["at"]) != through:
-        event = None
-    return context, event
+        moves = []
+        if previous_close is not None:
+            for level in fixed:
+                price = level.price
+                direction = 1 if level.role == "RESISTANCE" else -1
+                # A cleared resistance can become support, and vice versa.
+                role = -direction if level in flipped else direction
+                key = (level, role)
+                crossed = role * (previous_close - price) <= 0 < role * (bar.close - price)
+                extends = (role > 0 and high_break) or (role < 0 and low_break)
+                if crossed:
+                    tests.pop(key, None)
+                    if extends:
+                        stop = bar.low if role > 0 else bar.high
+                        if previous:
+                            stop = min(stop, previous.low) if role > 0 else max(stop, previous.high)
+                        moves.append((role, level, stop, "CONTINUATION", None))
+                    if level in flipped:
+                        flipped.remove(level)
+                    else:
+                        flipped.add(level)
+                    continue
+
+                extreme = bar.high if role > 0 else bar.low
+                near = abs(extreme - price) <= zone_width
+                rejected = (
+                    near and role * (price - bar.close) >= retreat
+                    and role * (extreme - bar.close) >= step / 10
+                )
+                first = tests.get(key)
+                if first and at - timestamp(first["at"]) > 30 * THREE:
+                    tests.pop(key)
+                    first = None
+                if not rejected:
+                    if first and not near and role * (price - extreme) > zone_width:
+                        first["separated"] = True
+                    continue
+                context["tests"].append({
+                    "level": price, "role": "RESISTANCE" if role > 0 else "SUPPORT",
+                    "extreme": extreme, "at": at.isoformat(),
+                    "first_test": first["at"] if first else None,
+                })
+                # Separate tests by a completed candle wholly away from the zone.
+                # A return to the broad outer zone is a watch. Confirmation
+                # requires retesting the original extreme or the level itself.
+                precise = first and (
+                    abs(extreme - price) <= step / 5
+                    or (
+                        abs(first["extreme"] - price) <= step / 5
+                        and abs(extreme - first["extreme"]) <= step / 10
+                    )
+                )
+                if first and first["separated"] and precise and at - timestamp(first["at"]) >= 3 * THREE:
+                    stop = max(first["extreme"], extreme) if role > 0 else min(first["extreme"], extreme)
+                    moves.append((-role, level, stop, "DOUBLE_REJECTION", first["at"]))
+                    tests.pop(key)
+                elif first is None or (
+                    not first["separated"] and role * (extreme - first["extreme"]) > 0
+                ):
+                    tests[key] = {
+                        "at": at.isoformat(),
+                        "extreme": extreme, "separated": False,
+                    }
+        signal = None
+        reversals = [move for move in moves if move[3] == "DOUBLE_REJECTION"]
+        eligible = reversals or moves
+        directions = {move[0] for move in eligible}
+        if len(directions) > 1:
+            context["state"] = "SIDEWAYS"
+            context["conflicting_level_events"] = True
+        elif eligible:
+            side, level, stop, kind, first_test = max(
+                eligible, key=lambda move: side_key(move, bar.close)
+            )
+            if side * (bar.close - stop) > 0:
+                if kind == "DOUBLE_REJECTION":
+                    scenario = "BEARISH_TO_BULLISH" if side > 0 else "BULLISH_TO_BEARISH"
+                else:
+                    scenario = "CONTINUOUS_BULLISH" if side > 0 else "CONTINUOUS_BEARISH"
+                context["state"] = scenario
+                signal = {
+                    "id": f"{at.isoformat()}:{side}", "at": at.isoformat(),
+                    "side": side, "scenario": scenario, "kind": kind,
+                    "level": level.price, "level_label": level.label,
+                    "close": bar.close, "invalidation": stop, "first_test": first_test,
+                }
+        previous = bar
+    return context, signal if signal and timestamp(signal["at"]) == through else None
+
+
+def side_key(move: tuple, close: float) -> float:
+    side, level, _, kind, _ = move
+    return -abs(level.price - close) if kind == "DOUBLE_REJECTION" else side * level.price
+
+
+def option_window(grid: list[float], spot: float) -> list[float]:
+    if not grid or not grid[0] <= spot <= grid[-1]:
+        return []
+    atm = atm_index(grid, spot)
+    return grid[max(0, atm - 2):atm + 3]
+
+
+def spot_plan(signal: dict, grid: list[float], mapping: dict | None) -> dict | None:
+    """Use listed NIFTY strike levels as explicit spot objectives."""
+    side, level = signal["side"], signal["level"]
+    ordered = sorted((strike for strike in grid if side * (strike - level) > 0), key=lambda x: side * x)
+    if signal["kind"] == "CONTINUATION":
+        # If the second grid level is mapped, use the first grid level as an
+        # intermediate checkpoint. Otherwise use the nearer listed objective.
+        mapped = {
+            row["price"] for row in (mapping or {}).get("levels", [])
+            if row["role"] == ("RESISTANCE" if side > 0 else "SUPPORT")
+        }
+        if len(ordered) >= 3 and ordered[1] in mapped:
+            ordered = ordered[1:]
+    if len(ordered) < 2:
+        return None
+    return {
+        "target": ordered[0], "target2": ordered[1],
+        "extension": ordered[2] if signal["kind"] == "CONTINUATION" and len(ordered) > 2 else None,
+        "target_source": "OPTION_STRIKE_LEVEL", "target2_source": "OPTION_STRIKE_LEVEL",
+    }
 
 
 def oi_sample(chain: list[dict], expiry: str, now: datetime) -> dict:
@@ -822,13 +810,27 @@ def oi_sample(chain: list[dict], expiry: str, now: datetime) -> dict:
         for row in chain
         if row["expiry"] == expiry and row["oi"] is not None
     }
-    return {"received_at": now.isoformat(), "expiry": expiry, "legs": legs}
+    return {
+        "received_at": now.isoformat(), "expiry": expiry, "legs": legs,
+        "quotes": {
+            f'{float(row["strike"])}:{row["side"]}': {
+                "instrument_key": row["instrument_key"], "bid": row.get("bid"), "ask": row.get("ask")
+            }
+            for row in chain if row["expiry"] == expiry
+        },
+    }
 
 
-def oi_strikes(grid: list[float], level: float, side: int) -> list[float]:
-    return sorted(
-        (x for x in grid if side * (x - level) > 0), key=lambda x: abs(x - level)
-    )[:2]
+def test_oi_changes(first: dict, current: dict, strikes: list[float], pivot: float) -> list[dict]:
+    rows = []
+    for strike in strikes:
+        row = {"strike": strike, "relative_to_level": "ABOVE" if strike > pivot else "BELOW" if strike < pivot else "AT"}
+        for leg in ("CE", "PE"):
+            key = f"{float(strike)}:{leg}"
+            old, new = first["legs"].get(key), current["legs"].get(key)
+            row[leg] = new[1] - old[1] if old and new and old[0] == new[0] else None
+        rows.append(row)
+    return rows
 
 
 def oi_context(
@@ -895,6 +897,11 @@ def oi_context(
         return "MIXED"
 
     status = classify(changes)
+    votes = [
+        (change > 0) - (change < 0)
+        for row in changes
+        for change in (-side * row["CE"], side * row["PE"])
+    ]
     prior_match = match(prior)
     return {
         "status": status,
@@ -902,6 +909,7 @@ def oi_context(
         "baseline_at": prior["received_at"],
         "interval_seconds": interval,
         "changes": changes,
+        "directional_balance": sum(votes),
         "support_persisted": bool(
             status == "SUPPORTING"
             and prior_match
@@ -910,7 +918,9 @@ def oi_context(
     }
 
 
-def strike_candidates(contracts: list[dict], side: int, spot: float) -> list[dict]:
+def strike_candidates(
+    contracts: list[dict], side: int, spot: float, reversal: bool = False
+) -> list[dict]:
     grid = grid_for(contracts)
     if not grid or not grid[0] <= spot <= grid[-1]:
         return []
@@ -919,19 +929,24 @@ def strike_candidates(contracts: list[dict], side: int, spot: float) -> list[dic
     available = {
         c["strike_price"]: c for c in contracts if c["instrument_type"] == kind
     }
+    window = option_window(grid, spot)
+    strikes = sorted(
+        (
+            strike for strike in window
+            if side * (spot - strike) >= 0
+            and (not reversal or side * (grid[index] - strike) > 0)
+        ),
+        key=lambda strike: abs(spot - strike),
+    )
     return [
-        {
-            "strike": grid[index - side * step],
-            "step": step,
-            "atm": grid[index],
-            "contract": available.get(grid[index - side * step]),
-        }
-        for step in (1, 2)
-        if 0 <= index - side * step < len(grid)
+        {"strike": strike, "step": step, "atm": grid[index], "contract": available.get(strike)}
+        for step, strike in enumerate(strikes, start=1)
     ]
 
 
-def select_strike(candidates: list[dict], quotes: dict, now: datetime):
+def select_strike(
+    candidates: list[dict], quotes: dict, now: datetime, chain_sample: dict | None = None
+):
     evaluated = []
     for candidate in candidates:
         row = dict(candidate)
@@ -948,7 +963,12 @@ def select_strike(candidates: list[dict], quotes: dict, now: datetime):
             row["reason"] = "MISSING_OR_STALE_TWO_SIDED_QUOTE"
             continue
         spread = (ask - bid) / ((ask + bid) / 2)
+        chain_leg = (chain_sample or {}).get("legs", {}).get(
+            f'{float(row["strike"])}:{contract["instrument_type"]}'
+        )
+        oi = chain_leg[1] if chain_leg and chain_leg[0] == contract["instrument_key"] else None
         row.update(
+            open_interest=oi,
             bid=bid,
             ask=ask,
             quote_at=q["timestamp"],
@@ -957,7 +977,8 @@ def select_strike(candidates: list[dict], quotes: dict, now: datetime):
         )
     selected = min(
         (row for row in evaluated if row["reason"] == "ELIGIBLE"),
-        key=lambda row: (row["spread"], row["step"]),
+        # Group spreads within five basis points before comparing available OI.
+        key=lambda row: (round(row["spread"] / 0.0005), -(row["open_interest"] or 0), row["step"]),
         default=None,
     )
     return selected, evaluated
@@ -1036,7 +1057,30 @@ def manage_position(
     opened = timestamp(position["opened_at"])
     if opened.date() < now.date() or now >= deadline:
         return close_position(state, now, "SESSION_EXIT", spot=spot)
-    side, stop, target = position["side"], position["stop"], position["target"]
+    side, target = position["side"], position["target"]
+    target2 = position.get("target2")
+
+    def observe_targets(price, **info):
+        if target2 is None:
+            if target is not None and side * (price - target) >= 0:
+                return close_position(state, now, "FIRST_OBJECTIVE", spot=price, **info)
+            return None
+        if not position.get("target1_hit") and side * (price - target) >= 0:
+            position["target1_hit"] = True
+            event_id(state, "T1", "FIRST_OBJECTIVE", position, now, spot=price, **info)
+        if not position.get("target2_hit") and side * (price - target2) >= 0:
+            position["target2_hit"] = True
+            extension = position.get("extension")
+            if extension is not None:
+                # Once T2 is reached, the T1 level protects the continuation leg.
+                position["stop"] = max((position["stop"], target), key=lambda p: side * p)
+            event_id(state, "T2", "SECOND_OBJECTIVE", position, now, spot=price, **info)
+            if extension is None:
+                return close_position(state, now, "SECOND_OBJECTIVE", spot=price, **info)
+        extension = position.get("extension")
+        if extension is not None and side * (price - extension) >= 0:
+            return close_position(state, now, "CONTINUATION_OBJECTIVE", spot=price, **info)
+        return None
     through = timestamp(position["monitored_through"])
     failed = {
         bar.start + THREE: bar.close
@@ -1051,14 +1095,13 @@ def manage_position(
         adverse, favorable = (bar.low, bar.high) if side == 1 else (bar.high, bar.low)
         at = bar.start + MINUTE
         # If both prices occur within an OHLC bar their order is unknown.
-        if side * (adverse - stop) <= 0:
+        if side * (adverse - position["stop"]) <= 0:
             return close_position(
                 state, now, "STRUCTURAL_STOP", spot=adverse, candle_at=at.isoformat()
             )
-        if target is not None and side * (favorable - target) >= 0:
-            return close_position(
-                state, now, "FIRST_OBJECTIVE", spot=favorable, candle_at=at.isoformat()
-            )
+        exit_at_target = observe_targets(favorable, candle_at=at.isoformat())
+        if exit_at_target:
+            return exit_at_target
         if at in failed:
             return close_position(
                 state, now, "FAILED_BREAK", spot=failed[at], candle_at=at.isoformat()
@@ -1066,16 +1109,19 @@ def manage_position(
         through = at
         position["monitored_through"] = at.isoformat()
     if spot is not None:
-        if side * (spot - stop) <= 0:
+        if side * (spot - position["stop"]) <= 0:
             return close_position(state, now, "STRUCTURAL_STOP", spot=spot)
-        if target is not None and side * (spot - target) >= 0:
-            return close_position(state, now, "FIRST_OBJECTIVE", spot=spot)
+        exit_at_target = observe_targets(spot)
+        if exit_at_target:
+            return exit_at_target
     gap = bool(bars and through <= bars[-1].start)
     return {
         "action": "HOLD",
         "position_id": position["id"],
         "candle_gap": gap,
         "index_quote_available": spot is not None,
+        "target1_hit": position.get("target1_hit", False),
+        "target2_hit": position.get("target2_hit", False),
     }
 
 
@@ -1118,6 +1164,7 @@ def evaluate(
     spot_quote: dict | None,
     get_quotes: Callable,
     clock: Callable,
+    chain_sample: dict | None = None,
 ) -> dict:
     now = clock()
     context, signal = price_event(bars, opens, through, state["map"])
@@ -1129,6 +1176,18 @@ def evaluate(
     missing = (
         minutes_for(through) - {bar.start for bar in bars} if through > opens else set()
     )
+    position = state["position"]
+    if (
+        position and not missing and signal
+        and (position.get("extension") is None or position.get("target2_hit"))
+        and signal["kind"] == "DOUBLE_REJECTION"
+        and signal["side"] != position["side"]
+        and timestamp(signal["at"]) > timestamp(position["opened_at"])
+    ):
+        management = close_position(
+            state, now, "CONFIRMED_DOUBLE_REJECTION",
+            spot=signal["close"], candle_at=signal["at"],
+        )
     result = {
         "at": now.isoformat(),
         "market": context,
@@ -1148,11 +1207,11 @@ def evaluate(
             state["last_signal"] = {
                 **signal,
                 "expiry": expiry,
-                "observation_strikes": oi_strikes(
-                    grid_for(contracts), signal["level"], signal["side"]
-                ),
+                "observation_strikes": option_window(grid_for(contracts), spot or signal["close"]),
             }
-    if management["action"] == "EXIT":
+    if management["action"] == "EXIT" and not (
+        signal and signal["kind"] == "DOUBLE_REJECTION" and not missing
+    ):
         result["decision"] = "POSITION_CLOSED"
     elif state["position"]:
         result["decision"] = (
@@ -1173,28 +1232,26 @@ def evaluate(
     elif spot is None or timestamp(spot_quote["timestamp"]) < through:
         result["decision"] = "FRESH_POST_TRIGGER_INDEX_QUOTE_REQUIRED"
     else:
-        # An old qualifying candle cannot select a contract after the next
-        # three-minute close. No prior trigger is replayed as a new alert.
+        # Keep selection within the completed candle's decision window.
         if decision_close(opens, now) > through:
             result["decision"] = "PRICE_EVENT_EXPIRED"
             return result
-        side, stop, target = signal["side"], signal["invalidation"], signal["target"]
+        side, stop = signal["side"], signal["invalidation"]
         risk = side * (spot - stop)
-        reward = side * (target - spot) if target is not None else None
-        result["risk"] = {
-            "stop": stop,
-            "target": target,
-            "risk_points": risk,
-            "room_points": reward,
-            "reward_risk": reward / risk if reward is not None and risk > 0 else None,
-        }
-        if risk <= 0 or side * (spot - signal["level"]) <= 0:
+        if risk <= 0 or (signal["kind"] == "CONTINUATION" and side * (spot - signal["level"]) <= 0):
             result["decision"] = "PRICE_EVENT_FAILED"
             return result
-        if reward is not None and reward <= 0:
+        plan = spot_plan(signal, grid_for(contracts), state["map"])
+        if not plan:
+            result["decision"] = "TWO_SPOT_TARGETS_UNAVAILABLE"
+            return result
+        reward = side * (plan["target"] - spot)
+        if reward <= 0:
             result["decision"] = "FIRST_OBJECTIVE_ALREADY_REACHED"
             return result
-        candidates = strike_candidates(contracts, side, spot)
+        result["risk"] = {**plan, "stop": stop, "risk_points": risk,
+                          "room_points": reward, "reward_risk": reward / risk}
+        candidates = strike_candidates(contracts, side, spot, signal["kind"] == "DOUBLE_REJECTION")
         keys = [
             row["contract"]["instrument_key"] for row in candidates if row["contract"]
         ]
@@ -1204,7 +1261,7 @@ def evaluate(
             result["option_quote_error"] = str(exc)
             quotes = {}
         now = clock()
-        selected, result["strike_checks"] = select_strike(candidates, quotes, now)
+        selected, result["strike_checks"] = select_strike(candidates, quotes, now, chain_sample)
         if now >= deadline or decision_close(opens, now) > through:
             result["decision"] = "PRICE_EVENT_EXPIRED"
             return result
@@ -1229,7 +1286,13 @@ def evaluate(
             "entry_spot": spot,
             "entry_ask": selected["ask"],
             "stop": stop,
-            "target": target,
+            **plan,
+            "trigger_at": signal["at"],
+            "option_quote_at": selected["quote_at"],
+            "option_entry_bid": selected["bid"],
+            "option_oi_at_selection": selected["open_interest"],
+            "entry_spot_quote_at": spot_quote["timestamp"],
+            "target1_hit": False,
             "level": signal["level"],
             "opened_at": now.isoformat(),
             "monitored_through": first_minute.isoformat(),
@@ -1341,8 +1404,7 @@ def run_market(
         chain = api.chain(expiry, contracts)
         return oi_sample(chain, expiry, clock())
 
-    # OI collection overlaps the price and quote checks. The decision uses
-    # price/quotes on this scan, independent of the optional chain result.
+    # Select on price and quotes while the advisory option-chain request runs.
     decision_map = state["map"]
     with ThreadPoolExecutor(max_workers=2) as pool:
         map_future = pool.submit(load_map) if refresh_map else None
@@ -1353,52 +1415,82 @@ def run_market(
         except FEED_ERRORS as exc:
             spot_quote = None
             errors["index_quote"] = str(exc)
-        result = evaluate(
-            state,
-            bars,
-            opens,
-            through,
-            deadline,
-            contracts,
-            expiry,
-            spot_quote,
-            api.quotes,
-            clock,
-        )
-        sample = None
-        if future:
+        def read_chain():
             try:
-                sample = future.result()
+                return future.result()
             except FEED_ERRORS as exc:
                 errors["live_oi"] = str(exc)
+                return None
+
+        chain_ready = future is not None and future.done()
+        sample = read_chain() if chain_ready else None
+        result = evaluate(
+            state, bars, opens, through, deadline, contracts, expiry,
+            spot_quote, api.quotes, clock, sample,
+        )
+        if future and not chain_ready:
+            sample = read_chain()
+        if sample:
+            now = clock()
+            cutoff = now - 100 * MINUTE
+            state["samples"] = [
+                item for item in state["samples"]
+                if timestamp(item["received_at"]) >= cutoff
+                and item["received_at"] != sample["received_at"]
+            ] + [{key: val for key, val in sample.items() if key != "quotes"}]
         if map_future:
             store_map(*map_future.result())
             result["map_recovered_for_next_scan"] = state["map"] is not decision_map
-    now = clock()
-    if sample:
-        samples = [
-            s
-            for s in state["samples"]
-            if now - timestamp(s["received_at"]) <= 15 * MINUTE
-            and s["received_at"] != sample["received_at"]
-        ]
-        state["samples"] = samples + [sample]
     signal = state["last_signal"]
-    if signal and signal["expiry"] == expiry:
-        oi = oi_context(
-            state["samples"], expiry, signal["side"], signal["observation_strikes"], now
-        )
-        result["oi_update"] = {"signal_id": signal["id"], **oi}
-        if result["decision"] == "ENTRY":
-            for item in state["outbox"]:
-                if item["id"] == result["alert_id"]:
-                    item["oi"] = oi
-                    break
+    spot = result.get("spot")
+    grid = grid_for(contracts)
+    window = option_window(grid, spot) if spot is not None else []
+    pivot = signal["level"] if signal and signal["expiry"] == expiry else spot
+    direction = signal["side"] if signal and signal["expiry"] == expiry else None
+    if sample and window:
+        oi = oi_context(state["samples"], expiry, direction or 1, window, clock())
+        if direction is None and oi["status"] != "UNAVAILABLE":
+            oi["status"] = "OBSERVED_NO_DIRECTION"
+        oi["window"] = [
+            {
+                "strike": strike,
+                "relative_to_level": "ABOVE" if strike > pivot else "BELOW" if strike < pivot else "AT",
+                **{
+                    leg: sample["legs"].get(f"{float(strike)}:{leg}", [None, None])[1]
+                    for leg in ("CE", "PE")
+                },
+                "quotes": {
+                    leg: sample["quotes"].get(f"{float(strike)}:{leg}")
+                    for leg in ("CE", "PE")
+                },
+            }
+            for strike in window
+        ]
+        current_event = result["price_event"]
+        if current_event and current_event.get("first_test"):
+            first_at = timestamp(current_event["first_test"])
+            first = next(
+                (row for row in state["samples"] if row["expiry"] == expiry
+                 and first_at <= timestamp(row["received_at"]) < first_at + THREE),
+                None,
+            )
+            if first:
+                oi["first_test_at"] = first["received_at"]
+                oi["since_first_test"] = test_oi_changes(first, sample, window, pivot)
+            else:
+                oi["first_test_oi"] = "UNAVAILABLE"
     else:
-        result["oi_update"] = {
-            "status": "UNAVAILABLE",
-            "reason": "NO_ACTIVE_PRICE_EVENT",
-        }
+        oi = {"status": "UNAVAILABLE",
+              "reason": "NO_CURRENT_CHAIN_SNAPSHOT" if not sample else "NO_CURRENT_SPOT_WINDOW"}
+    oi["observation_strikes"] = window
+    if signal:
+        oi["signal_id"] = signal["id"]
+    result["oi_update"] = oi
+    if result["decision"] == "ENTRY":
+        for item in state["outbox"]:
+            if item["id"] == result["alert_id"]:
+                item["oi"] = oi
+                break
     result["chain_received_at"] = sample["received_at"] if sample else None
     result["map_session"] = decision_map["session"] if decision_map else None
     result["map_status"] = (
@@ -1412,7 +1504,7 @@ def run_market(
 
 def save(path: Path, state: dict):
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix=".v142-", dir=path.parent)
+    fd, temporary = tempfile.mkstemp(prefix=".v143-", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             json.dump(
@@ -1441,7 +1533,7 @@ def load(path: Path, today: date) -> dict:
         or state.get("version") != VERSION
         or not (new_state(today).keys() <= state.keys())
     ):
-        raise ScannerError("INVALID_V142_STATE")
+        raise ScannerError("INVALID_V143_STATE")
     return state
 
 
@@ -1485,21 +1577,24 @@ def deliver(state: dict, path: Path, token: str) -> int:
         message = EmailMessage()
         message["From"], message["To"] = sender, recipient
         message["Subject"] = (
-            f'v142 {item["kind"]} | NIFTY {contract} | {item["reason"]}'
+            f'v143 {item["kind"]} | NIFTY {contract} | {item["reason"]}'
         )
         message["Message-ID"] = f'<{item["id"]}@{sender.rsplit("@", 1)[-1]}>'
-        target, rr = p["target"], p["reward_risk"]
+        target, target2, rr = p["target"], p.get("target2"), p["reward_risk"]
         lines = [
             f'Reference alert {item["created_at"]}',
             f'Strike {contract} expiring {p["expiry"]}',
             f'Index trigger level {p["level"]:.2f}',
-            f'Index at selection {p["entry_spot"]:.2f}',
-            f'Option ask at selection {p["entry_ask"]:.2f}',
-            f'Structural invalidation {p["stop"]:.2f}',
+            f'Strike entry price (option ask) {p["entry_ask"]:.2f}',
+            f'NIFTY spot entry {p["entry_spot"]:.2f}',
+            f'NIFTY spot SL {p["stop"]:.2f}',
             (
-                f"Next obstacle {target:.2f}"
-                if target is not None
-                else "Next obstacle unavailable"
+                f'NIFTY spot T1 {target:.2f} ({p.get("target_source", "legacy level")})'
+                if target is not None else "NIFTY spot T1 unavailable"
+            ),
+            (
+                f'NIFTY spot T2 {target2:.2f} ({p["target2_source"]})'
+                if target2 is not None else "NIFTY spot T2 unavailable"
             ),
             (
                 f"Underlying reward-to-risk {rr:.2f}R"
@@ -1507,13 +1602,28 @@ def deliver(state: dict, path: Path, token: str) -> int:
                 else "Reward-to-risk unavailable"
             ),
         ]
+        if p.get("trigger_at"):
+            lines.extend([
+                f'Trigger time {p["trigger_at"]}',
+                f'Strike selected at {p["opened_at"]}',
+                f'Option quote time {p["option_quote_at"]}',
+            ])
+        if p.get("extension") is not None:
+            lines.append(f'NIFTY spot continuation {p["extension"]:.2f} (T1 protects extension after T2)')
         if "oi" in item:
             oi = item["oi"]
             lines.append(
                 f'Live OI {oi["status"]} ({oi.get("received_at", "no comparable timestamp")})'
             )
+            for row in oi.get("since_first_test") or oi.get("changes", []):
+                relation = row.get("relative_to_level")
+                if not relation:
+                    relation = "ABOVE" if row["strike"] > p["level"] else "BELOW" if row["strike"] < p["level"] else "AT"
+                ce = f'{row["CE"]:+,}' if row["CE"] is not None else "unavailable"
+                pe = f'{row["PE"]:+,}' if row["PE"] is not None else "unavailable"
+                lines.append(f'OI change {relation} at {row["strike"]:g} | CE {ce} | PE {pe}')
         if item.get("spot") is not None:
-            lines.append(f'Index at exit observation {item["spot"]:.2f}')
+            lines.append(f'NIFTY spot at alert observation {item["spot"]:.2f}')
         message.set_content("\n".join(lines))
         item["smtp_stage"] = "LOCAL_SEND_STARTED"
         save(path, state)
@@ -1549,10 +1659,10 @@ def main(argv=None) -> int:
     if args.version:
         print(VERSION)
         return 0
-    mode = os.environ.get("V142_MODE", "shadow")
+    mode = os.environ.get("V143_MODE", "shadow")
     if mode not in ("shadow", "live"):
-        parser.error("V142_MODE must be shadow or live")
-    path = Path(os.environ.get("STATE_FILE", f"state/market_state_v142_{mode}.json"))
+        parser.error("V143_MODE must be shadow or live")
+    path = Path(os.environ.get("STATE_FILE", f"state/market_state_v143_{mode}.json"))
     token = os.environ.get("NOTIFICATION_CLAIM_TOKEN", "")
     try:
         now = datetime.now(IST)
@@ -1618,7 +1728,7 @@ def main(argv=None) -> int:
             save(path, state)
             log = (
                 Path(os.environ.get("AUDIT_DIR", "audit"))
-                / f"market_scan_v142_{mode}_{now.date()}.jsonl"
+                / f"market_scan_v143_{mode}_{now.date()}.jsonl"
             )
             append_audit(log, record)
             print(json.dumps(record, sort_keys=True, allow_nan=False))
