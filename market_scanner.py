@@ -222,7 +222,9 @@ class Upstox:
             raise ProviderError("UPSTOX_ANALYTICS_TOKEN missing or invalid")
         self._token = token
 
-    def get(self, path: str, params: dict | None = None):
+    def get(
+        self, path: str, params: dict | None = None, *, timeout: int = 7, attempts: int = 2
+    ):
         url = (
             "https://api.upstox.com"
             + path
@@ -236,9 +238,9 @@ class Upstox:
                 "User-Agent": f"nifty-scanner/{VERSION}",
             },
         )
-        for attempt in range(2):
+        for attempt in range(attempts):
             try:
-                with urlopen(req, timeout=7) as r:
+                with urlopen(req, timeout=timeout) as r:
 
                     def reject_constant(value):
                         raise ValueError("Invalid numeric JSON")
@@ -256,12 +258,12 @@ class Upstox:
                     )
                 return obj["data"]
             except HTTPError as e:
-                if e.code in (429, 500, 502, 503, 504) and attempt < 1:
+                if e.code in (429, 500, 502, 503, 504) and attempt + 1 < attempts:
                     time.sleep(1 + attempt)
                     continue
                 raise ProviderError(f"Upstox request failed HTTP {e.code}") from None
             except (URLError, TimeoutError, OSError, ValueError):
-                if attempt < 1:
+                if attempt + 1 < attempts:
                     time.sleep(1 + attempt)
                     continue
                 raise ProviderError(
@@ -321,7 +323,8 @@ class Upstox:
 
     def chain(self, expiry: str, contracts: list[dict]):
         data = self.get(
-            "/v2/option/chain", {"instrument_key": INDEX, "expiry_date": expiry}
+            "/v2/option/chain", {"instrument_key": INDEX, "expiry_date": expiry},
+            timeout=3, attempts=1,
         )
         if not isinstance(data, list) or not data:
             raise ProviderError("Empty option chain")
@@ -1228,25 +1231,6 @@ def evaluate(
                     grid_for(contracts), signal["level"], signal["side"]
                 ),
             }
-    saved = state["last_signal"]
-    if (
-        not signal and saved and "objectives" in saved and saved["expiry"] == expiry
-        and 0 < through - timestamp(saved["at"]) <= THREE
-        and not context.get("reversal_watch")
-        and context["state"] in (
-            ("BULLISH", "CONTINUOUS_BULLISH") if saved["side"] == 1
-            else ("BEARISH", "CONTINUOUS_BEARISH")
-        )
-    ):
-        signal = saved
-        result["pending_price_event"] = signal
-    if saved and expiry and saved["expiry"] == expiry:
-        result["oi_update"] = {
-            "signal_id": saved["id"],
-            **oi_context(state["samples"], expiry, saved["side"], saved["observation_strikes"], now),
-        }
-    else:
-        result["oi_update"] = {"status": "UNAVAILABLE", "reason": "NO_ACTIVE_PRICE_EVENT"}
     if management["action"] == "EXIT":
         result["decision"] = "POSITION_CLOSED"
     elif state["position"]:
@@ -1268,7 +1252,7 @@ def evaluate(
     elif spot is None or timestamp(spot_quote["timestamp"]) < through:
         result["decision"] = "FRESH_POST_TRIGGER_INDEX_QUOTE_REQUIRED"
     else:
-        # Quotes and the OI comparison must belong to this decision window.
+        # Keep selection within the completed candle's decision window.
         if decision_close(opens, now) > through:
             result["decision"] = "PRICE_EVENT_EXPIRED"
             return result
@@ -1287,13 +1271,6 @@ def evaluate(
             return result
         if reward is not None and reward <= 0:
             result["decision"] = "FIRST_OBJECTIVE_ALREADY_REACHED"
-            return result
-        oi = result["oi_update"]
-        if oi["status"] == "UNAVAILABLE" or timestamp(oi["received_at"]) < through:
-            result["decision"] = "WAITING_FOR_COMPARABLE_OI"
-            return result
-        if oi["directional_balance"] <= 0:
-            result["decision"] = "OI_DOES_NOT_CONFIRM"
             return result
         objectives = signal["objectives"]
         target_source = objectives[0]["label"] if objectives else "1R_PROJECTION"
@@ -1365,7 +1342,7 @@ def evaluate(
         result.update(
             decision="ENTRY",
             selected_position=position,
-            alert_id=event_id(state, "ENTRY", signal["scenario"], position, now, oi=oi),
+            alert_id=event_id(state, "ENTRY", signal["scenario"], position, now),
         )
     return result
 
@@ -1465,12 +1442,21 @@ def run_market(
         chain = api.chain(expiry, contracts)
         return oi_sample(chain, expiry, clock())
 
-    # Fetch price data and OI concurrently, then evaluate using both feeds.
+    # Select on price and quotes while the advisory option-chain request runs.
     decision_map = state["map"]
     with ThreadPoolExecutor(max_workers=2) as pool:
         map_future = pool.submit(load_map) if refresh_map else None
         future = pool.submit(chain_snapshot) if expiry else None
         bars = update_prices(state, api, opens, closes, through, clock, errors)
+        try:
+            spot_quote = api.quotes([INDEX]).get(INDEX)
+        except FEED_ERRORS as exc:
+            spot_quote = None
+            errors["index_quote"] = str(exc)
+        result = evaluate(
+            state, bars, opens, through, deadline, contracts, expiry,
+            spot_quote, api.quotes, clock,
+        )
         sample = None
         if future:
             try:
@@ -1485,18 +1471,27 @@ def run_market(
                 if timestamp(item["received_at"]) >= cutoff
                 and item["received_at"] != sample["received_at"]
             ] + [sample]
-        try:
-            spot_quote = api.quotes([INDEX]).get(INDEX)
-        except FEED_ERRORS as exc:
-            spot_quote = None
-            errors["index_quote"] = str(exc)
-        result = evaluate(
-            state, bars, opens, through, deadline, contracts, expiry,
-            spot_quote, api.quotes, clock,
-        )
         if map_future:
             store_map(*map_future.result())
             result["map_recovered_for_next_scan"] = state["map"] is not decision_map
+    signal = state["last_signal"]
+    if sample and signal and signal["expiry"] == expiry:
+        oi = oi_context(
+            state["samples"], expiry, signal["side"], signal["observation_strikes"], clock()
+        )
+    else:
+        oi = {
+            "status": "UNAVAILABLE",
+            "reason": "NO_CURRENT_CHAIN_SNAPSHOT" if not sample else "NO_ACTIVE_PRICE_EVENT",
+        }
+    if signal:
+        oi["signal_id"] = signal["id"]
+    result["oi_update"] = oi
+    if result["decision"] == "ENTRY":
+        for item in state["outbox"]:
+            if item["id"] == result["alert_id"]:
+                item["oi"] = oi
+                break
     result["chain_received_at"] = sample["received_at"] if sample else None
     result["map_session"] = decision_map["session"] if decision_map else None
     result["map_status"] = (
