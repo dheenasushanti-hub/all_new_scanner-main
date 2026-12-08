@@ -31,8 +31,8 @@ jobs:
       group: nifty-market-scanner
       cancel-in-progress: false
     env:
-      V142_MODE: ${{ vars.NIFTY_SCANNER_VERSION == 'v142' && 'live' || 'shadow' }}
-      STATE_FILE: ${{ format('state/market_state_v142_{0}.json', vars.NIFTY_SCANNER_VERSION == 'v142' && 'live' || 'shadow') }}
+      V142_MODE: live
+      STATE_FILE: state/market_state_v142_live.json
       NOTIFICATION_CLAIM_TOKEN: ${{ github.run_id }}:${{ github.run_attempt }}:v142
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       OPERATION: ${{ inputs.operation }}
@@ -54,7 +54,7 @@ jobs:
           test "$(git branch --show-current)" = "$DEFAULT_BRANCH"
           git fetch origin "$DEFAULT_BRANCH"
           test "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)"
-          if [[ "$V142_MODE" == live && "$OPERATION" == scan ]]; then
+          if [[ "$OPERATION" == scan ]]; then
             python - <<'PY'
           import json
           from pathlib import Path
@@ -103,7 +103,7 @@ jobs:
 
       - name: Arm and persist delivery before SMTP
         id: armed
-        if: ${{ always() && steps.run.outcome == 'success' && steps.persisted.outcome == 'success' && env.V142_MODE == 'live' && env.OPERATION == 'scan' }}
+        if: ${{ always() && steps.run.outcome == 'success' && steps.persisted.outcome == 'success' && env.OPERATION == 'scan' }}
         shell: bash
         run: |
           set -euo pipefail
