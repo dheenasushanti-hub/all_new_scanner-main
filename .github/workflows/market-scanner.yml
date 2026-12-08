@@ -64,7 +64,7 @@ jobs:
           import os
           from pathlib import Path
 
-          from v144 import IST, load, save
+          from market_scanner import IST, load, save
 
           unresolved = {"PENDING", "CLAIMED", "DELIVERY_UNCERTAIN"}
           for legacy in ("state/market_state_v141_live.json", "state/market_state_v120_3.json"):
