@@ -57,19 +57,48 @@ jobs:
           test "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)"
           if [[ "$OPERATION" == scan ]]; then
             python - <<'PY'
+          from datetime import datetime
+          from hashlib import sha256
           import json
+          import os
           from pathlib import Path
-          for legacy in (
-              "state/market_state_v142_live.json",
-              "state/market_state_v141_live.json",
-              "state/market_state_v120_3.json",
-          ):
+
+          from market_scanner import IST, load, save
+
+          unresolved = {"PENDING", "CLAIMED", "DELIVERY_UNCERTAIN"}
+          for legacy in ("state/market_state_v141_live.json", "state/market_state_v120_3.json"):
               path = Path(legacy)
               if path.exists():
                   old = json.loads(path.read_text())
-                  pending = {"PENDING", "CLAIMED", "DELIVERY_UNCERTAIN"}
-                  if old["position"] or any(item["status"] in pending for item in old["outbox"]):
+                  if old["position"] or any(item["status"] in unresolved for item in old["outbox"]):
                       raise SystemExit(f"Open legacy position or unresolved alerts in {legacy}")
+
+          source = Path("state/market_state_v142_live.json")
+          if source.exists():
+              old = json.loads(source.read_text())
+              if old["version"] != "142.0.0":
+                  raise SystemExit(f"Unexpected legacy state version in {source}")
+              if any(item["status"] in unresolved for item in old["outbox"]):
+                  raise SystemExit(f"Unresolved alerts require verification in {source}")
+              position = old["position"]
+              if position:
+                  fingerprint = sha256(
+                      json.dumps(position, sort_keys=True, allow_nan=False).encode()
+                  ).hexdigest()
+                  destination = Path(os.environ["STATE_FILE"])
+                  state = load(destination, datetime.now(IST).date())
+                  migrated = state.get("v142_position_handoff")
+                  if migrated is None:
+                      if state["position"]:
+                          raise SystemExit("Both v142 and v143 have open positions")
+                      state["position"] = position
+                      if state["day"] == old["day"]:
+                          state["consumed"] = sorted(set(state["consumed"]) | set(old["consumed"]))
+                      state["v142_position_handoff"] = fingerprint
+                      save(destination, state)
+                      print(json.dumps({"decision": "V142_POSITION_IMPORTED", "position_id": position["id"]}))
+                  elif migrated != fingerprint:
+                      raise SystemExit("The v142 position changed after handoff. Verify both states.")
           PY
           fi
           git config user.name 'github-actions[bot]'
