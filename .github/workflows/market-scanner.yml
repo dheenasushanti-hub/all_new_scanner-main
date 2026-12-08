@@ -1,9 +1,6 @@
 name: NIFTY scanner v144
 
 on:
-  schedule:
-    # 08:50 IST, weekdays. The scanner checks the exchange calendar and expiry.
-    - cron: '20 3 * * 1-5'
   # Point both Cloudflare dispatches to this workflow: preopen at 08:50 and scan from 09:15 IST.
   workflow_call:
     inputs:
@@ -40,7 +37,7 @@ jobs:
       STATE_FILE: state/market_state_v144_live.json
       NOTIFICATION_CLAIM_TOKEN: ${{ github.run_id }}:${{ github.run_attempt }}:v144
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-      OPERATION: ${{ github.event_name == 'schedule' && 'preopen' || inputs.operation }}
+      OPERATION: ${{ inputs.operation }}
     steps:
       - uses: actions/checkout@v6
         with:
