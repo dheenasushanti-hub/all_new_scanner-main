@@ -27,7 +27,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPCookieProcessor, Request, build_opener, urlopen
 
-VERSION = "145.0.0"
+VERSION = "145.1.0"
+STATE_VERSION = "145.0.0"
 IST = timezone(timedelta(hours=5, minutes=30))
 INDEX = "NSE_INDEX|Nifty 50"
 INDIA_VIX = "NSE_INDEX|India VIX"
@@ -266,7 +267,7 @@ class Upstox:
                 exp = date.fromisoformat(str(r["expiry"]))
             except (ValueError, KeyError):
                 continue
-            if exp == today:
+            if exp >= today:
                 try:
                     strike = read_number(
                         r["strike_price"], "listed_strike", positive=True
@@ -352,7 +353,7 @@ class Upstox:
             raise ProviderError("Incomplete option chain")
         return usable
 
-    def nse_chain(self, expiry: str, contracts: list[dict]):
+    def nse_chain(self, expiry: str, contracts: list[dict], session: date):
         """Read public NSE OI using an ordinary, cookie-aware HTTPS session."""
         host = "https://www.nseindia.com"
         opener = build_opener(HTTPCookieProcessor(CookieJar()))
@@ -369,7 +370,7 @@ class Upstox:
             payload = json.load(response, parse_float=finite_json_float)
         records = payload.get("records", payload)
         at = datetime.strptime(records["timestamp"], "%d-%b-%Y %H:%M:%S").replace(tzinfo=IST)
-        if at.date().isoformat() != expiry:
+        if at.date() != session:
             raise ProviderError("NSE_CHAIN_TIMESTAMP_INVALID_FOR_SESSION")
         listed = {(c["strike_price"], c["instrument_type"]): c["instrument_key"] for c in contracts}
         rows = []
@@ -862,7 +863,7 @@ def day_state(day: date) -> dict:
 
 
 def new_state(day: date) -> dict:
-    return {"version": VERSION, "position": None, "outbox": [], **day_state(day)}
+    return {"version": STATE_VERSION, "position": None, "outbox": [], **day_state(day)}
 
 
 def roll_state(state: dict, day: date):
@@ -1404,6 +1405,7 @@ def evaluate(state, bars, opens, through, deadline, contracts, expiry, spot_quot
                "oi": {leg: sample.get("legs", {}).get(f"{strike:.1f}:{leg}", [None, None])[1]
                       for leg in ("CE", "PE")}} for strike in window]}
     result = {"at": now.isoformat(), "spot": spot, "market": context, "price_event": signal,
+              "selected_expiry": expiry,
               "expected_through": through.isoformat(), "oi_update": oi,
               "position_action": management, "decision_errors": errors}
     missing = through > opens and bool(minutes_for(through) - {bar.start for bar in bars})
@@ -1416,15 +1418,16 @@ def evaluate(state, bars, opens, through, deadline, contracts, expiry, spot_quot
     if exited and not reverse_after_exit:
         return {**result, "decision": "POSITION_CLOSED"}
     if state["position"]:
-        if state["position"].get("target1_hit") and management["action"] == "HOLD":
+        if (state["position"].get("target1_hit") and management["action"] == "HOLD"
+                and state["position"]["expiry"] == expiry):
             result["runner_adjustment"] = adjust_runner(state, bars, through, grid, spot,
                                                          changes, earlier, clock())
         return {**result, "decision": "POSITION_OPEN" if management["action"] == "HOLD"
                 else "POSITION_EVENT_UNRESOLVED"}
     if now >= deadline or through == opens or missing or spot is None:
         return {**result, "decision": "ENTRY_INPUTS_NOT_READY"}
-    if expiry != through.date().isoformat():
-        return {**result, "decision": "NO_SAME_DAY_EXPIRY"}
+    if expiry is None or expiry < through.date().isoformat():
+        return {**result, "decision": "NO_LISTED_NIFTY_EXPIRY"}
     if len(window) != 5 or any(len(changes.get(strike, {})) != 2 for strike in window):
         return {**result, "decision": "COMPLETE_FIVE_STRIKE_OI_PAIR_REQUIRED"}
     candidates = context.get("price_candidates", [])
@@ -1726,12 +1729,13 @@ def run_market(
 
     if preopen or started < opens:
         if not expiry and "contracts" not in errors:
-            return {"decision": "NO_SAME_DAY_EXPIRY", "errors": errors}
+            return {"decision": "NO_LISTED_NIFTY_EXPIRY", "selected_expiry": None, "errors": errors}
         if refresh_map:
             store_map(*load_map())
         ready = state["map"] and state["map"]["levels"]
         return {
             "decision": "OPENING_MAP_SAVED" if ready else "OPENING_MAP_UNAVAILABLE",
+            "selected_expiry": expiry,
             "opening_map": state["map"],
             "errors": errors,
         }
@@ -1776,7 +1780,7 @@ def run_market(
             if current_incomplete or baseline_incomplete:
                 primary_sample = sample
                 try:
-                    fallback = api.nse_chain(expiry, contracts)
+                    fallback = api.nse_chain(expiry, contracts, today)
                     received_at = timestamp(fallback["received_at"])
                     if received_at > clock() or not snapshot_in_slot(fallback, through):
                         raise ProviderError("NSE_CHAIN_NOT_FROM_CURRENT_SCAN")
@@ -1803,6 +1807,8 @@ def run_market(
             store_map(*map_future.result())
             result["map_recovered_for_next_scan"] = state["map"] is not decision_map
     result["chain_received_at"] = sample["received_at"] if sample else None
+    if result["decision"] == "NO_LISTED_NIFTY_EXPIRY" and "contracts" in errors:
+        result["decision"] = "CONTRACTS_UNAVAILABLE"
     vix = quote_value(vix_quote, "last_price", through, clock())
     result["india_vix"] = {"value": vix[0], "at": vix[1].isoformat()} if vix else None
     result["map_session"] = decision_map["session"] if decision_map else None
@@ -1858,7 +1864,7 @@ def load(path: Path, today: date) -> dict:
             if (not isinstance(state, dict) or state.get("version") != f"{predecessor}.0.0"
                     or not fields <= state.keys()):
                 raise ScannerError(f"INVALID_V{predecessor}_HANDOFF_STATE")
-            state["version"] = VERSION
+            state["version"] = STATE_VERSION
             state.setdefault("last_v144_setup", None)
             state.setdefault("last_v144_exit", None)
             return state
@@ -1867,7 +1873,7 @@ def load(path: Path, today: date) -> dict:
         state = json.load(stream)
     if (
         not isinstance(state, dict)
-        or state.get("version") != VERSION
+        or state.get("version") != STATE_VERSION
         or not (new_state(today).keys() <= state.keys())
     ):
         raise ScannerError("INVALID_V145_STATE")
