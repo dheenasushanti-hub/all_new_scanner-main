@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""NIFTY v145 price and open-interest scanner. Python 3.11, standard library only."""
+"""NIFTY v146 price and open-interest scanner. Python 3.11, standard library only."""
 
 from __future__ import annotations
 
@@ -27,7 +27,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPCookieProcessor, Request, build_opener, urlopen
 
-VERSION = "145.1.0"
+VERSION = "146.0.0"
+# Releases share this on-disk schema so positions and queued alerts survive upgrades.
 STATE_VERSION = "145.0.0"
 IST = timezone(timedelta(hours=5, minutes=30))
 INDEX = "NSE_INDEX|Nifty 50"
@@ -35,6 +36,7 @@ INDIA_VIX = "NSE_INDEX|India VIX"
 MINUTE = timedelta(minutes=1)
 THREE = 3 * MINUTE
 ALERT_KINDS = {"ENTRY", "T1", "T2", "EXIT"}
+REVERSAL_KINDS = {"DOUBLE_REJECTION", "WICK_RETEST"}
 
 
 class ScannerError(RuntimeError):
@@ -335,7 +337,7 @@ class Upstox:
                     oi = None
                 prices = {}
                 if isinstance(market, dict):
-                    for source, name in (("bid_price", "bid"), ("ask_price", "ask")):
+                    for source, name in (("bid_price", "bid"), ("ask_price", "ask"), ("ltp", "ltp")):
                         try:
                             prices[name] = read_number(market.get(source), name, positive=True)
                         except DataError:
@@ -385,8 +387,12 @@ class Upstox:
                     continue
                 oi = read_number(leg["openInterest"], "NSE open interest", nonnegative=True)
                 if oi.is_integer():
+                    try:
+                        ltp = read_number(leg.get("lastPrice"), "NSE premium", positive=True)
+                    except DataError:
+                        ltp = None
                     rows.append({"expiry": expiry, "strike": strike, "side": kind,
-                                 "instrument_key": key, "oi": int(oi)})
+                                 "instrument_key": key, "oi": int(oi), "ltp": ltp})
         if not rows:
             raise ProviderError("NSE_CHAIN_HAS_NO_VERIFIED_CONTRACTS")
         return oi_sample(rows, expiry, at, source="NSE")
@@ -673,6 +679,27 @@ def minutes_for(through: datetime) -> set[datetime]:
     return {through - n * MINUTE for n in (3, 2, 1)}
 
 
+def wick_retest(bars: list[Candle], level: float, role: int, zone_width: float):
+    """Find a second approach separated by a retreat from the first wick."""
+    if len(bars) < 3:
+        return None
+    current, previous = bars[-1], bars[-2]
+    rebound = current.high - previous.high if role > 0 else previous.low - current.low
+    if rebound <= 0:
+        return None
+    retreat = previous.low if role > 0 else previous.high
+    following = previous
+    for prior in reversed(bars[:-2]):
+        if following.start - prior.start != THREE or role * (prior.close - level) >= 0:
+            break
+        wick = prior.high if role > 0 else prior.low
+        if abs(wick - level) <= zone_width and role * (wick - retreat) >= zone_width:
+            return {"at": (prior.start + THREE).isoformat(), "extreme": wick}
+        retreat = min(retreat, prior.low) if role > 0 else max(retreat, prior.high)
+        following = prior
+    return None
+
+
 def price_event(
     bars: list[Candle], opens: datetime, through: datetime, mapping: dict | None
 ) -> tuple[dict, dict | None]:
@@ -712,15 +739,17 @@ def price_event(
                 else {1: "BULLISH", -1: "BEARISH", 0: "SIDEWAYS"}[bias]
             ),
             "trend_side": bias,
+            "level_zone_width": zone_width,
             "through": at.isoformat(),
             "higher_high": high_break,
             "lower_low": low_break,
+            "open": bar.open,
             "high": bar.high,
             "low": bar.low,
             "close": bar.close,
             "tests": [],
         }
-        moves = []
+        moves, wick_moves = [], []
         if previous_close is not None:
             if before_previous is not None:
                 for role, extreme, left, right in (
@@ -750,9 +779,10 @@ def price_event(
                 crossed = role * (previous_close - price) <= 0 < role * (bar.close - price)
                 extends = (role > 0 and high_break) or (role < 0 and low_break)
                 if crossed:
+                    tested = key in tests
                     tests.pop(key, None)
                     tests.pop((level, -role), None)
-                    if extends and level in fixed:
+                    if extends and (level in fixed or tested):
                         stop = bar.low if role > 0 else bar.high
                         if previous:
                             stop = min(stop, previous.low) if role > 0 else max(stop, previous.high)
@@ -787,20 +817,28 @@ def price_event(
                         "at": at.isoformat(),
                         "extreme": extreme, "separated": False,
                     }
+                if at == through and not (first and first["separated"]):
+                    wick_first = wick_retest(threes, price, role, zone_width)
+                    if wick_first:
+                        stop = max(wick_first["extreme"], extreme) if role > 0 else min(
+                            wick_first["extreme"], extreme)
+                        move = (-role, level, stop, "WICK_RETEST", wick_first["at"])
+                        if not any(other[0] == -role and other[1].price == price
+                                   for other in wick_moves):
+                            wick_moves.append(move)
         reversals = [move for move in moves if move[3] == "DOUBLE_REJECTION"]
         continuations = [move for move in moves if move[3] == "CONTINUATION"]
         signals = []
-        for collection in (reversals, continuations):
+        for collection in (reversals, continuations, wick_moves):
             sides = {move[0] for move in collection}
             if len(sides) > 1:
                 context["conflicting_level_events"] = True
-                continue
             for side, level, stop, kind, first_test in sorted(
                 collection, key=lambda move: side_key(move, bar.close), reverse=True,
             ):
                 if side * (bar.close - stop) <= 0:
                     continue
-                if kind == "DOUBLE_REJECTION":
+                if kind in REVERSAL_KINDS:
                     scenario = "BEARISH_TO_BULLISH" if side > 0 else "BULLISH_TO_BEARISH"
                 else:
                     scenario = "CONTINUOUS_BULLISH" if side > 0 else "CONTINUOUS_BEARISH"
@@ -838,6 +876,8 @@ def oi_sample(chain: list[dict], expiry: str, now: datetime, source="UPSTOX") ->
     }
     return {
         "received_at": now.isoformat(), "expiry": expiry, "legs": legs, "source": source,
+        "premiums": {f'{float(row["strike"])}:{row["side"]}': row["ltp"]
+                     for row in chain if row["expiry"] == expiry and row.get("ltp") is not None},
         "quotes": {
             f'{float(row["strike"])}:{row["side"]}': {
                 "instrument_key": row["instrument_key"], "bid": row.get("bid"), "ask": row.get("ask")
@@ -1057,6 +1097,36 @@ def compare_chain(current, previous, strikes):
     return result
 
 
+def strike_oi_evidence(strike, current, previous, changes, earlier):
+    """Premium and OI movement can suggest a flow, without identifying the trader."""
+    volumes, premium_flow = {}, {}
+    for leg in ("CE", "PE"):
+        key = f"{strike:.1f}:{leg}"
+        current_row = current.get("legs", {}).get(key)
+        volumes[leg] = current_row[1] if current_row else None
+        now_price = current.get("premiums", {}).get(key)
+        old_price = (previous or {}).get("premiums", {}).get(key)
+        change = changes.get(strike, {}).get(leg)
+        if now_price is None or old_price is None or change is None:
+            continue
+        price_change = now_price - old_price
+        if change > 0:
+            flow = "BUYING_BUILDUP" if price_change > 0 else "WRITING_BUILDUP" if price_change < 0 else None
+        elif change < 0:
+            flow = "WRITING_UNWIND" if price_change > 0 else "BUYING_UNWIND" if price_change < 0 else None
+        else:
+            flow = None
+        if flow:
+            premium_flow[leg] = {"inference": flow, "premium_change": price_change}
+    call, put = volumes["CE"], volumes["PE"]
+    dominant = None
+    if call is not None and put is not None:
+        dominant = "CE" if call > put else "PE" if put > call else "BALANCED"
+    return {"strike": strike, "change_pct": changes.get(strike, {}),
+            "prior_change_pct": earlier.get(strike, {}), "oi": volumes,
+            "dominant_oi": dominant, "indicative_premium_flow": premium_flow}
+
+
 def snapshot_in_slot(sample, slot):
     return slot <= timestamp(sample["received_at"]) < slot + THREE
 
@@ -1092,6 +1162,54 @@ def entry_oi(changes, strike, adjacent, side, reversal):
     unwind = "CE" if side == 1 else "PE"
     return (directional_oi(key, side) and directional_oi(near, side)
             and key[unwind] <= -OI_THRESHOLD)
+
+
+def reversal_price_evidence(signal, context, spot, grid, changes, layered_oi):
+    side = signal["side"]
+    # Measure the recovery against the excursion from this candle's open
+    # to its rejection extreme. Use the live spot to include the latest move.
+    midpoint = (context["open"] + signal["retest_extreme"]) / 2
+    evidence = {"retest_open": context["open"], "retest_midpoint": midpoint, "live_spot": spot}
+    if side * (spot - midpoint) < 0 and not layered_oi:
+        return "RETEST_HAS_NOT_RECOVERED", evidence
+
+    # A candle can bounce off one level and reject the level in its path.
+    # Require that opposing test to clear, or its OI to support the reversal.
+    facing = "RESISTANCE" if side > 0 else "SUPPORT"
+    for test in context["tests"]:
+        level, extreme = test["level"], test["extreme"]
+        if (test["role"] != facing or side * (extreme - level) < 0
+                or side * (spot - extreme) > 0):
+            continue
+        strike = min(grid, key=lambda value: abs(value - level))
+        change = changes.get(strike, {})
+        if not directional_oi(change, side):
+            evidence.update(opposing_level=level, opposing_extreme=extreme,
+                            opposing_strike=strike, opposing_change_pct=change)
+            return "OPPOSING_REJECTION_STILL_ACTIVE", evidence
+    return None, evidence
+
+
+def wick_retest_oi(side, spot, level_strike, window, changes, between):
+    """Read OI at the retest, its neighbor, and the first strike in the path."""
+    defending = "PE" if side > 0 else "CE"
+    opposing = "CE" if side > 0 else "PE"
+    current = changes.get(level_strike, {})
+    paired = between.get(level_strike, {})
+    if (paired.get(defending, 0) < OI_THRESHOLD or not directional_oi(paired, side)
+            or current.get(opposing, 0) >= 0 or current.get(defending, 0) <= current[opposing]):
+        return None
+    behind = [strike for strike in window if side * (strike - level_strike) < 0]
+    ahead = [strike for strike in window if side * (strike - spot) > 0]
+    if not behind or not ahead:
+        return None
+    adjacent = min(behind, key=lambda strike: abs(strike - level_strike))
+    forward = min(ahead, key=lambda strike: abs(strike - spot))
+    if not directional_oi(between.get(adjacent, {}), side) or not directional_oi(changes[forward], side):
+        return None
+    return {"defense_at_key": paired, "adjacent_strike": adjacent,
+            "adjacent_between_tests_pct": between[adjacent], "path_strike": forward,
+            "path_change_pct": changes[forward]}
 
 
 def layered_continuation(side, spot, window, grid, mapping, sample, changes, earlier):
@@ -1147,7 +1265,7 @@ def opening_continuation(context, bars, through, mapping, spot):
     }
 
 
-def spot_objectives(side, spot, bars, mapping, window, changes):
+def spot_objectives(side, spot, bars, mapping, window, changes, tested=(), sample=None):
     """Return known barriers in travel order, retaining the actual spot level."""
     role = "RESISTANCE" if side > 0 else "SUPPORT"
     levels = {level.price: level.label for level in market_levels(mapping) if level.role == role}
@@ -1161,9 +1279,24 @@ def spot_objectives(side, spot, bars, mapping, window, changes):
             if level.role != role and side * (bars[-1].close - level.price) < 0:
                 levels.setdefault(level.price, "RETEST_OF_MAPPED_" + level.label)
     barrier_leg = "CE" if side > 0 else "PE"
+    opposing_leg = "PE" if side > 0 else "CE"
     for strike in window:
         if changes.get(strike, {}).get(barrier_leg, 0) >= OI_THRESHOLD:
             levels.setdefault(strike, "LIVE_OI_BARRIER")
+    for test in tested:
+        level = test["level"]
+        if (test["role"] != role or side * (test["extreme"] - level) < 0
+                or side * (level - spot) <= 0 or not window):
+            continue
+        strike = min(window, key=lambda value: abs(value - level))
+        if abs(strike - level) > (mapping or {}).get("strike_step", 50) / 2:
+            continue
+        legs = (sample or {}).get("legs", {})
+        defense = legs.get(f"{strike:.1f}:{barrier_leg}")
+        opposite = legs.get(f"{strike:.1f}:{opposing_leg}")
+        if defense and opposite and defense[1] > opposite[1] and not directional_oi(
+                changes.get(strike, {}), side):
+            levels.setdefault(level, "OI_DEFENDED_INTRADAY_TEST")
     result = []
     for level in sorted(levels, key=lambda value: side * value):
         distance = side * (level - spot)
@@ -1369,6 +1502,29 @@ def manage_live_position(state, bars, spot_reading, bid_reading, now, deadline, 
             "proposed_t2_touch": position.get("proposed_t2_touch")}
 
 
+def quote_entry(evidence, get_quotes, clock, through):
+    for row in evidence["strike_checks"]:
+        if row["reason"] != "AWAITING_FRESH_QUOTE":
+            continue
+        key = row["contract"]["instrument_key"]
+        try:
+            quote_result = get_quotes([key]).get(key)
+        except FEED_ERRORS as exc:
+            row.update(reason="QUOTE_FETCH_FAILED", error=str(exc))
+            continue
+        captured = clock()
+        bid = quote_value(quote_result, "bid", through, captured)
+        ask = quote_value(quote_result, "ask", through, captured)
+        if not bid or not ask or bid[0] > ask[0]:
+            row["reason"] = "QUOTE_INVALID_FOR_THIS_SCAN"
+            continue
+        row.update(reason="ELIGIBLE", bid=bid[0], ask=ask[0], quote_at=ask[1].isoformat())
+        evidence["decision"] = "ELIGIBLE"
+        return row
+    evidence["decision"] = "NO_ELIGIBLE_STRIKE"
+    return None
+
+
 def evaluate(state, bars, opens, through, deadline, contracts, expiry, spot_quote,
              get_quotes, clock, chain_sample=None):
     now = clock()
@@ -1400,10 +1556,7 @@ def evaluate(state, bars, opens, through, deadline, contracts, expiry, spot_quot
     oi = {"source": source if sample else None, "chain_received_at": sample.get("received_at"),
           "baseline_at": previous["received_at"] if previous else None,
           "older_at": older["received_at"] if older else None, "window": [
-              {"strike": strike, "change_pct": changes.get(strike, {}),
-               "prior_change_pct": earlier.get(strike, {}),
-               "oi": {leg: sample.get("legs", {}).get(f"{strike:.1f}:{leg}", [None, None])[1]
-                      for leg in ("CE", "PE")}} for strike in window]}
+              strike_oi_evidence(strike, sample, previous, changes, earlier) for strike in window]}
     result = {"at": now.isoformat(), "spot": spot, "market": context, "price_event": signal,
               "selected_expiry": expiry,
               "expected_through": through.isoformat(), "oi_update": oi,
@@ -1421,7 +1574,7 @@ def evaluate(state, bars, opens, through, deadline, contracts, expiry, spot_quot
         if (state["position"].get("target1_hit") and management["action"] == "HOLD"
                 and state["position"]["expiry"] == expiry):
             result["runner_adjustment"] = adjust_runner(state, bars, through, grid, spot,
-                                                         changes, earlier, clock())
+                                                         changes, earlier, clock(), context, sample)
         return {**result, "decision": "POSITION_OPEN" if management["action"] == "HOLD"
                 else "POSITION_EVENT_UNRESOLVED"}
     if now >= deadline or through == opens or missing or spot is None:
@@ -1451,23 +1604,24 @@ def evaluate(state, bars, opens, through, deadline, contracts, expiry, spot_quot
                 "invalidation": min(b.low for b in recent) if trend > 0 else max(b.high for b in recent),
                 "structure_at": (through - THREE).isoformat(),
             })
+    ordered_setups.extend(row for row in candidates if row["kind"] == "WICK_RETEST")
     if exited:
         # A same-scan flip needs its own completed opposite rejection and a
         # spot quote observed after the exit. A position exit is never a signal.
-        ordered_setups = [row for row in ordered_setups if row["kind"] == "DOUBLE_REJECTION"
+        ordered_setups = [row for row in ordered_setups if row["kind"] in REVERSAL_KINDS
                           and row["side"] == -position["side"]]
     if not ordered_setups:
         return {**result, "decision": "POSITION_CLOSED" if exited else "WATCHING_LEVELS"}
     closed = [bar for bar in bars if bar.start + MINUTE <= through]
     evaluated = []
-    selected = None
+    qualified = []
     for signal in ordered_setups:
         side = signal["side"]
         stop = round(spot - side * INITIAL_SPOT_RISK, 2)
         structure = signal["structure_at"]
         last = state.get("last_v144_setup")
         last_exit = state.get("last_v144_exit")
-        rejection = signal["kind"] == "DOUBLE_REJECTION"
+        rejection = signal["kind"] in REVERSAL_KINDS
         evidence = {"signal": signal, "strike_checks": []}
         evaluated.append(evidence)
         same_level = last and last["side"] == side and last["level"] == signal["level"]
@@ -1479,30 +1633,51 @@ def evaluate(state, bars, opens, through, deadline, contracts, expiry, spot_quot
         if signal["id"] in state["consumed"] or reused:
             evidence["decision"] = "SETUP_ALREADY_TRADED"
             continue
+        if (signal["kind"] == "CONTINUATION" and signal["level_label"] == "CONFIRMED_INTRADAY_SWING"
+                and side * (spot - signal["level"]) <= 0):
+            evidence["decision"] = "INTRADAY_BREAK_RECLAIMED"
+            continue
         if rejection and (side * (spot - signal["level"]) <= 0
                           or side * (spot - signal["retest_extreme"]) <= 0):
             evidence["decision"] = "REJECTION_RECLAIMED"
             continue
-        goals = spot_objectives(side, spot, closed, state["map"], window, changes)
-        if not goals:
-            evidence["decision"] = "NO_VERIFIED_SPOT_OBJECTIVE"
-            continue
-        target, target_source = goals[0]
-        target2, target2_source = goals[1] if len(goals) > 1 else (None, None)
+        retest_oi = None
         if rejection:
             key = min(grid, key=lambda strike: abs(strike - signal["level"]))
             defending_leg = "PE" if side > 0 else "CE"
             first = chain_at(state["samples"], timestamp(signal["first_test"]), expiry, source)
             between_tests = compare_chain(sample, first, window)
+            retest_oi = wick_retest_oi(side, spot, key, window, changes, between_tests)
             evidence["rejection_oi"] = {
                 "first_test_snapshot": first["received_at"] if first else None,
                 "key_strike": key, "between_tests_pct": between_tests.get(key, {}),
                 "latest_pct": changes.get(key, {}),
+                "support_across_levels": retest_oi,
             }
-            if (changes.get(key, {}).get(defending_leg, 0) <= 0
-                    or between_tests.get(key, {}).get(defending_leg, 0) <= 0):
+            blocked, price_evidence = reversal_price_evidence(
+                signal, context, spot, grid, changes, retest_oi)
+            evidence["reversal_price"] = price_evidence
+            if blocked:
+                evidence["decision"] = blocked
+                continue
+            if not retest_oi and (changes.get(key, {}).get(defending_leg, 0) <= 0
+                                  or between_tests.get(key, {}).get(defending_leg, 0) <= 0):
                 evidence["decision"] = "RETEST_LEVEL_OI_NOT_DEFENDING"
                 continue
+        goals = spot_objectives(side, spot, closed, state["map"], window, changes,
+                                context["tests"], sample)
+        if retest_oi:
+            path = retest_oi["path_strike"]
+            if not goals or side * (path - goals[0][0]) < 0:
+                goals = [(path, "FIRST_RETEST_PATH_STRIKE"), *[
+                    goal for goal in goals if abs(path - goal[0]) > 2 * TARGET_RADIUS
+                ]]
+        if not goals:
+            evidence["decision"] = "NO_VERIFIED_SPOT_OBJECTIVE"
+            continue
+        target, target_source = goals[0]
+        target2, target2_source = goals[1] if len(goals) > 1 else (None, None)
+        evidence["objectives"] = [{"spot": level, "source": label} for level, label in goals[:2]]
         # A growing wall makes T1 nearer. When that pressure also appears at
         # the next distinct level ahead, a reversal lacks an open path.
         barrier = "CE" if side > 0 else "PE"
@@ -1526,39 +1701,38 @@ def evaluate(state, bars, opens, through, deadline, contracts, expiry, spot_quot
             evidence["strike_checks"].append(row)
             direct = entry_oi(changes, strike, adjacent, side, rejection)
             supported = layered if side == trend and not rejection else None
-            if not contract or not (direct or supported):
+            if not contract or not (direct or supported or retest_oi):
                 row["reason"] = "CONTRACT_OR_OI_DID_NOT_QUALIFY"
                 continue
             row["oi_confirmation"] = (
-                "DOUBLE_REJECTION" if rejection else "KEY_AND_ADJACENT" if direct else "LAYERED_OI"
-            )
+                "RETEST_OI_ACROSS_LEVELS" if retest_oi else "DOUBLE_REJECTION" if rejection
+                else "KEY_AND_ADJACENT" if direct else "LAYERED_OI")
             if supported:
                 evidence["layered_oi"] = supported
-            key = contract["instrument_key"]
-            try:
-                quote_result = get_quotes([key]).get(key)
-            except FEED_ERRORS as exc:
-                row.update(reason="QUOTE_FETCH_FAILED", error=str(exc))
-                continue
-            captured = clock()
-            bid = quote_value(quote_result, "bid", through, captured)
-            ask = quote_value(quote_result, "ask", through, captured)
-            if not bid or not ask or bid[0] > ask[0]:
-                row["reason"] = "QUOTE_INVALID_FOR_THIS_SCAN"
-                continue
-            row.update(reason="ELIGIBLE", bid=bid[0], ask=ask[0], quote_at=ask[1].isoformat())
-            selected = row
-            break
-        evidence["decision"] = "ELIGIBLE" if selected else "NO_ELIGIBLE_STRIKE"
+            row["reason"] = "AWAITING_FRESH_QUOTE"
+        if any(row["reason"] == "AWAITING_FRESH_QUOTE" for row in evidence["strike_checks"]):
+            evidence["decision"] = "SETUP_QUALIFIED"
+            qualified.append((evidence, target_source, target2_source))
+        else:
+            evidence["decision"] = "NO_ELIGIBLE_STRIKE"
+    result["setup_checks"] = evaluated
+    if len({row["signal"]["side"] for row, _, _ in qualified}) > 1:
+        return {**result, "decision": "CONFLICTING_ELIGIBLE_DIRECTIONS"}
+    selected = None
+    for evidence, target_source, target2_source in qualified:
+        selected = quote_entry(evidence, get_quotes, clock, through)
         if selected:
             break
-    result["setup_checks"] = evaluated
-    best = next((row for row in evaluated if row["strike_checks"]), evaluated[0])
-    result.update(price_event=best["signal"], risk=best.get("risk"), strike_checks=best["strike_checks"])
-    if not selected:
+    if selected is None:
+        best = next((row for row in evaluated if row["strike_checks"]), evaluated[0])
+        result.update(price_event=best["signal"], risk=best.get("risk"), strike_checks=best["strike_checks"])
         if exited:
             return {**result, "decision": "POSITION_CLOSED", "next_setup_decision": best["decision"]}
         return {**result, "decision": best["decision"]}
+    signal = evidence["signal"]
+    target, target2 = evidence["risk"]["target"], evidence["risk"]["target2"]
+    stop, rr = evidence["risk"]["stop"], evidence["risk"]["reward_risk"]
+    side, structure = signal["side"], signal["structure_at"]
     result.update(price_event=signal, risk=evidence["risk"], strike_checks=evidence["strike_checks"])
     now = clock()
     if now >= deadline or decision_close(opens, now) != through:
@@ -1582,13 +1756,14 @@ def evaluate(state, bars, opens, through, deadline, contracts, expiry, spot_quot
     return {**result, "decision": "ENTRY", "selected_position": position, "alert_id": alert}
 
 
-def adjust_runner(state, bars, through, grid, spot, changes, earlier, observed_at):
+def adjust_runner(state, bars, through, grid, spot, changes, earlier, observed_at,
+                  context=None, sample=None):
     position = state["position"]
     if spot is None or not changes or not earlier or not grid:
         return None
     side = position["side"]
-    available = [b for b in bars if b.start + MINUTE <= through and b.start >= through - THREE]
-    if len(available) != 3:
+    available = [b for b in bars if b.start in minutes_for(through)]
+    if {bar.start for bar in available} != minutes_for(through):
         return None
     structure = min(b.low for b in available) if side > 0 else max(b.high for b in available)
     risk = side * (spot - structure)
@@ -1607,9 +1782,13 @@ def adjust_runner(state, bars, through, grid, spot, changes, earlier, observed_a
     if (current is not None and not active and side * (current - spot) > TARGET_RADIUS
             and supports(current, changes) and supports(current, earlier)):
         position["target2_active_at"] = observed_at.isoformat()
+        strike = min(grid, key=lambda value: abs(value - current))
         return {"previous_t2": current, "new_t2": current, "reason": "T2_ACTIVATED",
+                "oi_strike": strike, "oi_change_pct": changes[strike],
+                "previous_oi_change_pct": earlier[strike],
                 "active_at": position["target2_active_at"]}
-    goals = spot_objectives(side, spot, available, state["map"], window, changes)
+    goals = spot_objectives(side, spot, available, state["map"], window, changes,
+                            (context or {}).get("tests", ()), sample)
     for target, label in goals:
         if side * (target - position["target"]) <= TARGET_RADIUS:
             continue
@@ -1625,7 +1804,11 @@ def adjust_runner(state, bars, through, grid, spot, changes, earlier, observed_a
             continue
         position.update(target2=target, target2_source=label, target2_active_at=observed_at.isoformat())
         position.pop("proposed_t2_touch", None)
+        strike = min(grid, key=lambda value: abs(value - target))
         return {"previous_t2": current, "new_t2": target, "remaining_spot_rr": reward / risk,
+                "remaining_spot_risk": risk, "remaining_spot_reward": reward,
+                "oi_strike": strike, "oi_change_pct": changes[strike],
+                "previous_oi_change_pct": earlier[strike],
                 "active_at": position["target2_active_at"],
                 "reason": "PERSISTENT_T2_OI" if farther else "NEARER_SPOT_OBSTACLE"}
     return None
@@ -1985,9 +2168,9 @@ def main(argv=None) -> int:
     if args.version:
         print(VERSION)
         return 0
-    mode = os.environ.get("V145_MODE", "live")
+    mode = os.environ.get("V146_MODE", "live")
     if mode not in ("shadow", "live"):
-        parser.error("V145_MODE must be shadow or live")
+        parser.error("V146_MODE must be shadow or live")
     path = Path(os.environ.get("STATE_FILE", f"state/market_state_v145_{mode}.json"))
     token = os.environ.get("NOTIFICATION_CLAIM_TOKEN", "")
     try:
@@ -2054,7 +2237,7 @@ def main(argv=None) -> int:
             save(path, state)
             log = (
                 Path(os.environ.get("AUDIT_DIR", "audit"))
-                / f"market_scan_v145_{mode}_{now.date()}.jsonl"
+                / f"market_scan_v146_{mode}_{now.date()}.jsonl"
             )
             append_audit(log, record)
             print(json.dumps(record, sort_keys=True, allow_nan=False))
