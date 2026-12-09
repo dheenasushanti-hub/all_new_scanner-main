@@ -1,7 +1,7 @@
 name: NIFTY scanner v145
 
 on:
-  # Point both Cloudflare dispatches to this workflow: preopen at 08:50 and scan from 09:15 IST.
+  # Point both Cloudflare dispatches to this workflow: preopen at 08:51 and scan from 09:15 IST.
   workflow_call:
     inputs:
       operation:
