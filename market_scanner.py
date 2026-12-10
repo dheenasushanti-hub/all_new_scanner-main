@@ -27,7 +27,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPCookieProcessor, Request, build_opener, urlopen
 
-VERSION = "146.1.0"
+VERSION = "146.1.2"
 # Releases share this on-disk schema so positions and queued alerts survive upgrades.
 STATE_VERSION = "145.0.0"
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -35,7 +35,7 @@ INDEX = "NSE_INDEX|Nifty 50"
 INDIA_VIX = "NSE_INDEX|India VIX"
 MINUTE = timedelta(minutes=1)
 THREE = 3 * MINUTE
-ALERT_KINDS = {"ENTRY", "T1", "T2", "EXIT"}
+ALERT_KINDS = {"ENTRY", "T1", "T2", "T2_REVISED", "EXIT"}
 REVERSAL_KINDS = {"DOUBLE_REJECTION", "WICK_RETEST"}
 
 
@@ -918,9 +918,12 @@ def roll_state(state: dict, day: date):
 
 
 def event_id(
-    state: dict, kind: str, reason: str, position: dict, now: datetime, **info
+    state: dict, kind: str, reason: str, position: dict, now: datetime, *, revision=None, **info
 ) -> str:
-    digest = sha256(f'{kind}:{position["id"]}'.encode()).hexdigest()[:24]
+    key = f'{kind}:{position["id"]}'
+    if revision is not None:
+        key += f":{revision}"
+    digest = sha256(key.encode()).hexdigest()[:24]
     if not any(row["id"] == digest for row in state["outbox"]):
         state["outbox"].append(
             {
@@ -1414,6 +1417,61 @@ def observe_spot(bar, position):
     return extreme if hit_target else None, adverse if hit_stop else None
 
 
+def raise_runner_stop(position, bid, observed):
+    stop = position["premium_stop"]
+    peak = position.get("premium_high", stop + RUNNER_PREMIUM_RISK)
+    if bid <= peak:
+        return None
+    position.update(premium_high=bid, premium_high_at=observed.isoformat(),
+                    premium_stop=max(stop, round(bid - RUNNER_PREMIUM_RISK, 2)))
+    if position["premium_stop"] > stop:
+        return {"previous_stop": stop, "stop": position["premium_stop"],
+                "high_bid": bid, "observed_at": observed.isoformat()}
+    return None
+
+
+def restore_runner_peak(position, log_path, now):
+    """Initialize a pre-trail position from fresh bids already saved in the audit."""
+    if (not position or not position.get("v144_plan") or position.get("premium_stop") is None
+            or position.get("premium_anchor") is None or not position.get("premium_anchor_at")
+            or "premium_high" in position):
+        return None
+    anchor_at = timestamp(position["premium_anchor_at"])
+    if anchor_at.date() != now.date():
+        return None
+    position["premium_high"] = max(position["premium_anchor"], position["premium_stop"] + RUNNER_PREMIUM_RISK)
+    if position["premium_high"] == position["premium_anchor"]:
+        position["premium_high_at"] = anchor_at.isoformat()
+    latest = (anchor_at, position["premium_anchor"])
+    change = None
+    try:
+        with log_path.open(encoding="utf-8") as audit:
+            for line in audit:
+                try:
+                    frame = json.loads(line)
+                    action = frame.get("position_action") or {}
+                    stop = frame.get("runner_stop") or {}
+                    if action.get("position_id") != position["id"] or stop.get("anchor_at") != (
+                            position["premium_anchor_at"]):
+                        continue
+                    observed = timestamp(stop["bid_at"])
+                    if not anchor_at <= observed <= now:
+                        continue
+                    bid = read_number(stop["observed_bid"], "audited option bid", positive=True)
+                except FEED_ERRORS:
+                    continue
+                if observed <= latest[0]:
+                    continue
+                latest = (observed, bid)
+                raised = raise_runner_stop(position, bid, observed)
+                if raised:
+                    change = raised
+    except OSError:
+        pass
+    position.update(premium_last_bid_at=latest[0].isoformat(), premium_last_bid=latest[1])
+    return change
+
+
 def manage_live_position(state, bars, spot_reading, bid_reading, now, deadline, opens, cutoff_bid=None):
     position = state["position"]
     if not position:
@@ -1427,6 +1485,9 @@ def manage_live_position(state, bars, spot_reading, bid_reading, now, deadline, 
     pending_at_start = position.get("pending_interval")
     anchor_at = position.get("premium_anchor_at")
     if bid_reading and anchor_at and bid_reading[1] < timestamp(anchor_at):
+        bid_reading = None
+    last_bid_at = position.get("premium_last_bid_at")
+    if bid_reading and last_bid_at and bid_reading[1] <= timestamp(last_bid_at):
         bid_reading = None
     new_t1 = None
     spot_stop_reanchor = None
@@ -1454,7 +1515,17 @@ def manage_live_position(state, bars, spot_reading, bid_reading, now, deadline, 
         if bid_reading and bid_reading[1] >= not_before and position.get("premium_stop") is None:
             bid, at = bid_reading
             position.update(premium_anchor=bid, premium_anchor_at=at.isoformat(),
+                            premium_high=bid, premium_high_at=at.isoformat(),
+                            premium_last_bid_at=at.isoformat(), premium_last_bid=bid,
                             premium_stop=round(bid - RUNNER_PREMIUM_RISK, 2))
+
+    def trail():
+        stop = position.get("premium_stop")
+        if stop is None or bid_reading is None or bid_reading[0] <= stop:
+            return None
+        bid, at = bid_reading
+        position.update(premium_last_bid_at=at.isoformat(), premium_last_bid=bid)
+        return raise_runner_stop(position, bid, at)
 
     def target_hit(value, at):
         nonlocal new_t1
@@ -1498,7 +1569,7 @@ def manage_live_position(state, bars, spot_reading, bid_reading, now, deadline, 
         if cutoff:
             return finish("SESSION_EXIT_UNRESOLVED_INTERVAL", spot, pending_interval=pending)
         publish_t1()
-        return {"action": "UNRESOLVED", **pending}
+        return {"action": "UNRESOLVED", **pending, "premium_stop_trail": trail()}
 
     # Re-read an unresolved minute on subsequent scans. A later spot or bid
     # does not establish the ordering of events inside that earlier minute.
@@ -1593,8 +1664,10 @@ def manage_live_position(state, bars, spot_reading, bid_reading, now, deadline, 
     if cutoff:
         observed = max(deadline, spot_reading[1]) if spot_reading else now
         return finish("SESSION_EXIT", spot, observed_at=observed.isoformat())
+    stop_trail = trail()
     publish_t1()
     return {"action": "HOLD", "position_id": position["id"], "fraction": position["fraction"],
+            "premium_stop_trail": stop_trail,
             "spot_stop_reanchor": spot_stop_reanchor,
             "spot_stop_anchor_pending": "spot_stop_anchor_due" in position,
             "premium_stop_pending": bool(position.get("target1_hit") and position.get("premium_stop") is None),
@@ -1632,6 +1705,12 @@ def audit_runner_stop(position, bid_reading):
     anchor_at = position.get("premium_anchor_at")
     if bid_reading and anchor_at and bid_reading[1] < timestamp(anchor_at):
         bid_reading = None
+    last_bid_at = position.get("premium_last_bid_at")
+    if bid_reading and last_bid_at:
+        last_at = timestamp(last_bid_at)
+        if bid_reading[1] < last_at or (bid_reading[1] == last_at
+                                        and bid_reading[0] != position.get("premium_last_bid")):
+            bid_reading = None
     if stop is None:
         status = "AWAITING_T1_ANCHOR"
     elif bid_reading is None:
@@ -1642,6 +1721,8 @@ def audit_runner_stop(position, bid_reading):
         "status": status,
         "t1_at": position.get("target1_observed_at"),
         "anchor_at": anchor_at,
+        "highest_bid": position.get("premium_high", position.get("premium_anchor")),
+        "highest_bid_at": position.get("premium_high_at", anchor_at),
         "active_premium_sl": stop,
         "active_spot_sl": position["stop"] if stop is None else None,
         "observed_bid": bid_reading[0] if bid_reading else None,
@@ -1709,8 +1790,12 @@ def evaluate(state, bars, opens, through, deadline, contracts, expiry, spot_quot
         if not held.get("target1_hit"):
             return {**result, "decision": "POSITION_OPEN"}
         if held["expiry"] == expiry:
+            revision_bid = None
+            if runner_stop and runner_stop["bid_at"]:
+                revision_bid = (runner_stop["observed_bid"], timestamp(runner_stop["bid_at"]))
             result["runner_adjustment"] = adjust_runner(state, bars, through, grid, spot,
-                                                         changes, earlier, clock(), context, sample)
+                                                         changes, earlier, clock(), context, sample,
+                                                         bid_reading=revision_bid)
 
     def skip_entry(reason):
         if held:
@@ -1918,7 +2003,7 @@ def evaluate(state, bars, opens, through, deadline, contracts, expiry, spot_quot
 
 
 def adjust_runner(state, bars, through, grid, spot, changes, earlier, observed_at,
-                  context=None, sample=None):
+                  context=None, sample=None, *, bid_reading=None):
     position = state["position"]
     if spot is None or not changes or not earlier or not grid:
         return None
@@ -1966,12 +2051,22 @@ def adjust_runner(state, bars, through, grid, spot, changes, earlier, observed_a
         position.update(target2=target, target2_source=label, target2_active_at=observed_at.isoformat())
         position.pop("proposed_t2_touch", None)
         strike = min(grid, key=lambda value: abs(value - target))
-        return {"previous_t2": current, "new_t2": target, "remaining_spot_rr": reward / risk,
-                "remaining_spot_risk": risk, "remaining_spot_reward": reward,
-                "oi_strike": strike, "oi_change_pct": changes[strike],
-                "previous_oi_change_pct": earlier[strike],
-                "active_at": position["target2_active_at"],
-                "reason": "PERSISTENT_T2_OI" if farther else "NEARER_SPOT_OBSTACLE"}
+        adjustment = {
+            "previous_t2": current, "new_t2": target, "remaining_spot_rr": reward / risk,
+            "remaining_spot_risk": risk, "remaining_spot_reward": reward,
+            "oi_strike": strike, "oi_change_pct": changes[strike],
+            "previous_oi_change_pct": earlier[strike], "active_at": position["target2_active_at"],
+            "reason": "PERSISTENT_T2_OI" if farther else "NEARER_SPOT_OBSTACLE",
+        }
+        if current is not None:
+            revision = position.get("target2_revision", 0) + 1
+            position["target2_revision"] = revision
+            adjustment["alert_id"] = event_id(
+                state, "T2_REVISED", adjustment["reason"], position, observed_at, revision=revision,
+                observed_at=observed_at.isoformat(), spot=spot, target2_adjustment=adjustment.copy(),
+                option_quote=event_option_quote(bid_reading, "BID"),
+            )
+        return adjustment
     return None
 
 
@@ -2267,6 +2362,7 @@ def format_alert(item):
         "ENTRY": ("ENTRY", "Strike Price"),
         "T1": ("Target T1", "Strike Price at T1"),
         "T2": ("Target T2", "Strike Price at T2"),
+        "T2_REVISED": ("T2 Revised", "Strike Price at Revision"),
         "SL": ("SL HIT", "Strike Price at SL"),
         "EXIT": ("EXIT", "Strike Price at Exit"),
     }[kind]
@@ -2309,10 +2405,31 @@ def format_alert(item):
                 adjustment += f", active from {anchor:%H:%M:%S} IST"
         lines.append(f"Adjust SL Level for T2: {adjustment}")
         lines.append("Position trimmed to 50%.")
+        lines.append(f"Runner protection: {RUNNER_PREMIUM_RISK:g} points below the highest fresh bid after T1.")
     elif kind == "T2":
         lines.append("Adjust SL Nifty Level: Position closed at T2.")
+    elif kind == "T2_REVISED":
+        adjustment = item["target2_adjustment"]
+        new_t2 = adjustment["new_t2"]
+        side = position["side"]
+        boundary = new_t2 - side * TARGET_RADIUS
+        comparison = "at or above" if side > 0 else "at or below"
+        stop = position.get("premium_stop")
+        active_stop = (f"{level(stop)} option premium" if stop is not None
+                       else f"{level(position.get('stop'))} NIFTY spot")
+        explanation = ("Two consecutive supportive OI comparisons"
+                       if reason == "PERSISTENT_T2_OI" else "Nearer spot obstacle with supportive OI")
+        lines.extend([
+            f"Previous Nifty T2 Target Level: {level(adjustment['previous_t2'])}",
+            f"Revised Nifty T2 Target Level: {level(new_t2)}",
+            f"T2 Alert Threshold: {comparison} {level(boundary)}",
+            f"Active Runner SL: {active_stop}",
+            f"Reason for Revision: {explanation}. Remaining spot RR {adjustment['remaining_spot_rr']:.2f}.",
+        ])
     elif kind in {"SL", "EXIT"}:
         lines.append(f"REASON FOR EXIT: {reason.replace('_', ' ').title()}")
+        if "PREMIUM_STOP" in reason and position.get("premium_stop") is not None:
+            lines.append(f"Runner SL Trigger: {level(position['premium_stop'])} option premium.")
     if quote_at and timestamp(quote_at) != event_at:
         lines.append(f"Strike Price Observation Time: {timestamp(quote_at):%H:%M:%S} IST")
     if item.get("spot_observed_at") and item["spot_observed_at"] != item.get("observed_at"):
@@ -2388,6 +2505,7 @@ def main(argv=None) -> int:
     token = os.environ.get("NOTIFICATION_CLAIM_TOKEN", "")
     try:
         now = datetime.now(IST)
+        log = Path(os.environ.get("AUDIT_DIR", "audit")) / f"market_scan_v146_{mode}_{now.date()}.jsonl"
         with local_lock(path):
             state = load(path, now.date())
             if args.arm_delivery or args.deliver_armed:
@@ -2437,6 +2555,7 @@ def main(argv=None) -> int:
             else:
                 if mode == "live" and args.scan and not token:
                     raise ScannerError("NOTIFICATION_CLAIM_TOKEN_MISSING")
+                recovered = restore_runner_peak(state["position"], log, now) if args.scan else None
                 result = run_market(
                     state,
                     MarketData(os.environ.get("UPSTOX_ANALYTICS_TOKEN", "")),
@@ -2446,12 +2565,10 @@ def main(argv=None) -> int:
                     claim(state, token, datetime.now(IST))
                 elif mode == "shadow":
                     state["outbox"].clear()
+                if recovered:
+                    result["runner_stop_recovery"] = recovered
             record = {"version": VERSION, "mode": mode, "at": now.isoformat(), **result}
             save(path, state)
-            log = (
-                Path(os.environ.get("AUDIT_DIR", "audit"))
-                / f"market_scan_v146_{mode}_{now.date()}.jsonl"
-            )
             append_audit(log, record)
             print(json.dumps(record, sort_keys=True, allow_nan=False))
             return int(args.preopen and result["decision"] == "OPENING_MAP_UNAVAILABLE")
