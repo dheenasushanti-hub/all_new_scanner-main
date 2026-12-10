@@ -27,7 +27,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPCookieProcessor, Request, build_opener, urlopen
 
-VERSION = "146.1.2"
+VERSION = "146.1.3"
 # Releases share this on-disk schema so positions and queued alerts survive upgrades.
 STATE_VERSION = "145.0.0"
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -35,7 +35,7 @@ INDEX = "NSE_INDEX|Nifty 50"
 INDIA_VIX = "NSE_INDEX|India VIX"
 MINUTE = timedelta(minutes=1)
 THREE = 3 * MINUTE
-ALERT_KINDS = {"ENTRY", "T1", "T2", "T2_REVISED", "EXIT"}
+ALERT_KINDS = {"ENTRY", "SL_REVISED", "T1", "T2", "T2_REVISED", "EXIT"}
 REVERSAL_KINDS = {"DOUBLE_REJECTION", "WICK_RETEST"}
 
 
@@ -711,6 +711,7 @@ def price_event(
     fixed = list({(level.price, level.role): level for level in reversed(fixed)}.values())
     intraday = []
     tests = {}
+    defended = {}
     flipped = set()
     previous = before_previous = None
     context, signal = {"state": "COLLECTING_OPENING_BASELINE"}, None
@@ -719,6 +720,7 @@ def price_event(
         at = bar.start + THREE
         if bar.start != (previous.start + THREE if previous else opens):
             tests.clear()
+            defended.clear()
             flipped.clear()
             intraday.clear()
             before_previous = None
@@ -780,6 +782,7 @@ def price_event(
                 extends = (role > 0 and high_break) or (role < 0 and low_break)
                 if crossed:
                     tested = key in tests
+                    defended.pop(level, None)
                     tests.pop(key, None)
                     tests.pop((level, -role), None)
                     if extends and (level in fixed or tested):
@@ -801,13 +804,17 @@ def price_event(
                     if first and not near and role * (price - extreme) > zone_width:
                         first["separated"] = True
                     continue
+                role_name = "RESISTANCE" if role > 0 else "SUPPORT"
                 context["tests"].append({
-                    "level": price, "role": "RESISTANCE" if role > 0 else "SUPPORT",
+                    "level": price, "role": role_name,
                     "extreme": extreme, "at": at.isoformat(),
                     "first_test": first["at"] if first else None,
                 })
                 # Require a distinct intervening swing away from the tested zone.
                 if first and first["separated"]:
+                    if level in intraday:
+                        defended[level] = {"level": price, "role": role_name,
+                                           "first_test": first["at"], "last_test": at.isoformat()}
                     stop = max(first["extreme"], extreme) if role > 0 else min(first["extreme"], extreme)
                     moves.append((-role, level, stop, "DOUBLE_REJECTION", first["at"]))
                 elif first is None or (
@@ -850,6 +857,7 @@ def price_event(
                     "retest_extreme": bar.low if side > 0 else bar.high,
                 })
         context["price_candidates"] = signals
+        context["defended_intraday"] = list(defended.values())
         signal = signals[0] if signals else None
         before_previous = previous
         previous = bar
@@ -1399,6 +1407,37 @@ def spot_objectives(side, spot, bars, mapping, window, changes, tested=(), sampl
     return result
 
 
+def defended_entry_objectives(side, spot, context, window, changes, earlier, sample, retest_oi):
+    """Audit retested intraday edges and any price/OI evidence that weakens them."""
+    role, defense, opposite = ("RESISTANCE", "CE", "PE") if side > 0 else ("SUPPORT", "PE", "CE")
+    legs = sample.get("legs", {})
+    extending = side * (spot - context.get("close", spot)) > 0
+    objectives = []
+    for test in context.get("defended_intraday", []):
+        level = test["level"]
+        if test["role"] != role or side * (level - spot) <= 0:
+            continue
+        strike = min(window, key=lambda value: abs(value - level))
+        if abs(strike - level) > context["level_zone_width"]:
+            continue
+        defending = legs.get(f"{strike:.1f}:{defense}")
+        opposing = legs.get(f"{strike:.1f}:{opposite}")
+        if not defending or not opposing or defending[1] <= opposing[1]:
+            continue
+        latest_pct = changes.get(strike, {})
+        previous_pct = earlier.get(strike, {})
+        weakening = None
+        if extending and directional_oi(latest_pct, side):
+            if directional_oi(previous_pct, side):
+                weakening = "PRICE_EXTENSION_AND_PERSISTENT_OI"
+            elif retest_oi and retest_oi["path_strike"] == strike:
+                weakening = "PRICE_EXTENSION_AND_OI_ALONG_RETEST_PATH"
+        objectives.append({**test, "oi_strike": strike, "weakening": weakening,
+                           "defending_oi": defending[1], "opposing_oi": opposing[1],
+                           "latest_pct": latest_pct, "previous_pct": previous_pct})
+    return sorted(objectives, key=lambda row: side * row["level"])
+
+
 def eligible_target(position, at):
     if not position.get("target1_hit"):
         return position["target"]
@@ -1509,7 +1548,10 @@ def manage_live_position(state, bars, spot_reading, bid_reading, now, deadline, 
             if "PREMIUM_STOP" in reason and (not reading or reading[1] != at):
                 reading = None
             details["option_quote"] = event_option_quote(reading, "BID", at)
-        return close_position(state, now, reason, spot=event_spot, **details)
+        outcome = close_position(state, now, reason, spot=event_spot, **details)
+        if spot_stop_reanchor is not None:
+            outcome["spot_stop_reanchor"] = spot_stop_reanchor
+        return outcome
 
     def anchor(not_before):
         if bid_reading and bid_reading[1] >= not_before and position.get("premium_stop") is None:
@@ -1622,11 +1664,25 @@ def manage_live_position(state, bars, spot_reading, bid_reading, now, deadline, 
         due = position.get("spot_stop_anchor_due")
         if due is not None and end == timestamp(due):
             old_stop = position["stop"]
-            position.update(stop=round(bar.close - side * INITIAL_SPOT_RISK, 2),
+            candidate = round(bar.close - side * INITIAL_SPOT_RISK, 2)
+            tightens = side * (candidate - old_stop) > 0
+            position.update(stop=candidate if tightens else old_stop,
                             spot_stop_anchor=bar.close, spot_stop_anchor_at=end.isoformat())
             position.pop("spot_stop_anchor_due")
-            spot_stop_reanchor = {"previous_stop": old_stop, "stop": position["stop"],
+            status = "UNCHANGED"
+            if tightens:
+                status = "TIGHTENED"
+            elif candidate != old_stop:
+                status = "MAXIMUM_INITIAL_RISK"
+            spot_stop_reanchor = {"previous_stop": old_stop, "candidate_stop": candidate,
+                                  "stop": position["stop"], "status": status,
                                   "nifty_close": bar.close, "at": end.isoformat()}
+            if tightens:
+                alert = event_id(state, "SL_REVISED", "SPOT_SL_TIGHTENED", position, now,
+                                 spot=bar.close, observed_at=end.isoformat(),
+                                 spot_stop_adjustment=dict(spot_stop_reanchor),
+                                 option_quote=event_option_quote(bid_reading, "BID", end))
+                spot_stop_reanchor["alert_id"] = alert
         cursor = end
         position["monitored_through"] = end.isoformat()
 
@@ -1904,6 +1960,14 @@ def evaluate(state, bars, opens, through, deadline, contracts, expiry, spot_quot
                 goals = [(path, "FIRST_RETEST_PATH_STRIKE"), *[
                     goal for goal in goals if abs(path - goal[0]) > 2 * TARGET_RADIUS
                 ]]
+        defended = defended_entry_objectives(side, spot, context, window, changes, earlier, sample, retest_oi)
+        if defended:
+            evidence["defended_intraday_objectives"] = defended
+            edge = next((row["level"] for row in defended if not row["weakening"]), None)
+            if edge is not None and (not goals or side * (edge - goals[0][0]) <= 0):
+                goals = [(edge, "OI_DEFENDED_INTRADAY_RANGE"), *[
+                    goal for goal in goals if side * (goal[0] - edge) > 2 * TARGET_RADIUS
+                ]]
         if not goals:
             evidence["decision"] = "NO_VERIFIED_SPOT_OBJECTIVE"
             continue
@@ -1967,7 +2031,10 @@ def evaluate(state, bars, opens, through, deadline, contracts, expiry, spot_quot
         if selected:
             break
     if selected is None:
-        best = next((row for row in evaluated if row["strike_checks"]), evaluated[0])
+        best = next((row for row in evaluated if row["strike_checks"]), None)
+        if best is None:
+            best = next((row for row in evaluated if row["decision"] == "ENTRY_RR_BELOW_MINIMUM"
+                         and row["objectives"][0]["source"] == "OI_DEFENDED_INTRADAY_RANGE"), evaluated[0])
         result.update(price_event=best["signal"], risk=best.get("risk"), strike_checks=best["strike_checks"])
         if exited:
             return {**result, "decision": "POSITION_CLOSED", "next_setup_decision": best["decision"]}
@@ -2363,6 +2430,7 @@ def format_alert(item):
         "T1": ("Target T1", "Strike Price at T1"),
         "T2": ("Target T2", "Strike Price at T2"),
         "T2_REVISED": ("T2 Revised", "Strike Price at Revision"),
+        "SL_REVISED": ("SL Revised", "Strike Price at Revision"),
         "SL": ("SL HIT", "Strike Price at SL"),
         "EXIT": ("EXIT", "Strike Price at Exit"),
     }[kind]
@@ -2408,6 +2476,13 @@ def format_alert(item):
         lines.append(f"Runner protection: {RUNNER_PREMIUM_RISK:g} points below the highest fresh bid after T1.")
     elif kind == "T2":
         lines.append("Adjust SL Nifty Level: Position closed at T2.")
+    elif kind == "SL_REVISED":
+        adjustment = item["spot_stop_adjustment"]
+        lines.extend([
+            f"Previous Nifty SL Level: {level(adjustment['previous_stop'])}",
+            f"Revised Nifty SL Level: {level(adjustment['stop'])}",
+            "Reason for Revision: Tightened after the next completed 3-minute NIFTY candle.",
+        ])
     elif kind == "T2_REVISED":
         adjustment = item["target2_adjustment"]
         new_t2 = adjustment["new_t2"]
@@ -2430,6 +2505,8 @@ def format_alert(item):
         lines.append(f"REASON FOR EXIT: {reason.replace('_', ' ').title()}")
         if "PREMIUM_STOP" in reason and position.get("premium_stop") is not None:
             lines.append(f"Runner SL Trigger: {level(position['premium_stop'])} option premium.")
+        elif reason in {"SPOT_STOP", "LATER_VERIFIED_SPOT_STOP"}:
+            lines.append(f"Nifty SL Trigger: {level(position['stop'])}")
     if quote_at and timestamp(quote_at) != event_at:
         lines.append(f"Strike Price Observation Time: {timestamp(quote_at):%H:%M:%S} IST")
     if item.get("spot_observed_at") and item["spot_observed_at"] != item.get("observed_at"):
