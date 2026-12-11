@@ -27,7 +27,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPCookieProcessor, Request, build_opener, urlopen
 
-VERSION = "146.1.3"
+VERSION = "146.1.4"
 # Releases share this on-disk schema so positions and queued alerts survive upgrades.
 STATE_VERSION = "145.0.0"
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -556,6 +556,16 @@ def opening_map(
                     }
                 )
         scores.extend(known)
+    close_index = atm_index(band, prior.close) if band else 0
+    local = band[max(0, close_index - 2):close_index + 3]
+    nearby = []
+    for strike in local:
+        if strike == prior.close:
+            continue
+        side, other, role = ("CE", "PE", "RESISTANCE") if strike > prior.close else ("PE", "CE", "SUPPORT")
+        if (strike, side) in closing and (strike, other) in closing and closing[strike, side] > closing[strike, other]:
+            nearby.append({"price": strike, "side": side, "role": role,
+                           "closing_oi": closing[strike, side], "opposite_closing_oi": closing[strike, other]})
     return {
         "session": prior.start.date().isoformat(),
         "expiry": expiry,
@@ -563,6 +573,7 @@ def opening_map(
         "strike_step": min((b - a for a, b in zip(grid, grid[1:])), default=50.0),
         "prior": serialize_bar(prior),
         "levels": levels,
+        "nearby_levels": nearby,
         "scores": scores,
         "missing": missing,
     }
@@ -745,6 +756,7 @@ def price_event(
             "through": at.isoformat(),
             "higher_high": high_break,
             "lower_low": low_break,
+            "previous_close": previous_close,
             "open": bar.open,
             "high": bar.high,
             "low": bar.low,
@@ -1173,6 +1185,33 @@ def directional_oi(row, side):
     return side * row.get("CE", 0) < 0 < side * row.get("PE", 0)
 
 
+def paired_oi(sample, strike):
+    legs = (sample or {}).get("legs", {})
+    return {leg: legs[f"{strike:.1f}:{leg}"][1] for leg in ("CE", "PE") if f"{strike:.1f}:{leg}" in legs}
+
+
+def oi_boundary_breaks(context, through, spot, grid, window, previous, changes):
+    close, before = context.get("close"), context.get("previous_close")
+    if close is None or before is None:
+        return []
+    setups = []
+    for strike in window:
+        side = 1 if before <= strike < min(spot, close) else -1 if max(spot, close) < strike <= before else 0
+        if not side:
+            continue
+        wall, opposite = ("CE", "PE") if side > 0 else ("PE", "CE")
+        oi = paired_oi(previous, strike)
+        if oi.get(wall, 0) <= oi.get(opposite, 0) or opposite not in oi:
+            continue
+        setup = {"id": f"{through.isoformat()}:{side}", "at": through.isoformat(),
+                 "side": side, "kind": "CONTINUATION", "level": strike, "level_label": "LIVE_OI_BOUNDARY",
+                 "scenario": "CONTINUOUS_BULLISH" if side > 0 else "CONTINUOUS_BEARISH",
+                 "structure_at": (through - THREE).isoformat()}
+        if breached_level_oi(setup, grid, window, changes):
+            setups.append(setup)
+    return setups
+
+
 def entry_oi(changes, strike, adjacent, side, reversal):
     key, near = changes.get(strike, {}), changes.get(adjacent, {})
     if reversal:
@@ -1436,6 +1475,30 @@ def defended_entry_objectives(side, spot, context, window, changes, earlier, sam
                            "defending_oi": defending[1], "opposing_oi": opposing[1],
                            "latest_pct": latest_pct, "previous_pct": previous_pct})
     return sorted(objectives, key=lambda row: side * row["level"])
+
+
+def entry_objectives(side, spot, goals, window, sample, changes, earlier, mapping):
+    """Use paired OI to keep the first barrier, including a large wall with flat OI."""
+    wall, opposite = ("CE", "PE") if side > 0 else ("PE", "CE")
+    levels = dict(goals)
+    preopen = {level["price"] for level in (mapping or {}).get("nearby_levels", []) if level["side"] == wall}
+    for strike in window:
+        oi = paired_oi(sample, strike)
+        if side * (strike - spot) > 0 and opposite in oi and oi.get(wall, 0) > oi[opposite]:
+            levels.setdefault(strike, "PREOPEN_CONFIRMED_BY_LIVE_OI" if strike in preopen else "LIVE_OI_DOMINANCE")
+    if not levels:
+        return []
+    ordered = sorted(levels, key=lambda level: side * level)
+    first = ordered[0]
+    rest = []
+    for level in ordered[1:]:
+        if side * (level - first) <= 2 * TARGET_RADIUS:
+            continue
+        strike = min(window, key=lambda value: abs(value - level))
+        easing = directional_oi(changes.get(strike, {}), side) and directional_oi(earlier.get(strike, {}), side)
+        if not easing or abs(strike - level) > TARGET_RADIUS:
+            rest.append((level, levels[level]))
+    return [(first, levels[first]), *rest]
 
 
 def eligible_target(position, at):
@@ -1868,6 +1931,7 @@ def evaluate(state, bars, opens, through, deadline, contracts, expiry, spot_quot
     early = opening_continuation(context, bars, through, state["map"], spot)
     ordered_setups = [row for row in candidates if row["kind"] == "DOUBLE_REJECTION"]
     ordered_setups.extend(row for row in candidates if row["kind"] == "CONTINUATION")
+    ordered_setups.extend(oi_boundary_breaks(context, through, spot, grid, window, previous, changes))
     trend = context.get("trend_side", 0)
     layered = (layered_continuation(trend, spot, window, grid, state["map"], sample, changes, earlier)
                if trend and context["state"] != "SIDEWAYS" else None)
@@ -1919,10 +1983,16 @@ def evaluate(state, bars, opens, through, deadline, contracts, expiry, spot_quot
         if signal["id"] in state["consumed"] or reused:
             evidence["decision"] = "SETUP_ALREADY_TRADED"
             continue
-        if (signal["kind"] == "CONTINUATION" and signal["level_label"] == "CONFIRMED_INTRADAY_SWING"
-                and side * (spot - signal["level"]) <= 0):
-            evidence["decision"] = "INTRADAY_BREAK_RECLAIMED"
-            continue
+        if not rejection and "close" in context:
+            level = signal["level"]
+            adverse = context["low" if side > 0 else "high"]
+            if side * (spot - level) <= 0 or side * (spot - adverse) < 0:
+                evidence["decision"] = "INTRADAY_BREAK_RECLAIMED"
+                continue
+            if side * (context["close"] - level) <= 0 or (
+                    signal["kind"] != "CONTINUATION" and side * (adverse - level) > 0):
+                evidence["decision"] = "WAITING_FOR_COMPLETED_BOUNDARY_BREAK"
+                continue
         if rejection and (side * (spot - signal["level"]) <= 0
                           or side * (spot - signal["retest_extreme"]) <= 0):
             evidence["decision"] = "REJECTION_RECLAIMED"
@@ -1960,6 +2030,7 @@ def evaluate(state, bars, opens, through, deadline, contracts, expiry, spot_quot
                 goals = [(path, "FIRST_RETEST_PATH_STRIKE"), *[
                     goal for goal in goals if abs(path - goal[0]) > 2 * TARGET_RADIUS
                 ]]
+        goals = entry_objectives(side, spot, goals, window, sample, changes, earlier, state["map"])
         defended = defended_entry_objectives(side, spot, context, window, changes, earlier, sample, retest_oi)
         if defended:
             evidence["defended_intraday_objectives"] = defended
@@ -1992,6 +2063,29 @@ def evaluate(state, bars, opens, through, deadline, contracts, expiry, spot_quot
         if rr is None or rr < ENTRY_RR:
             evidence["decision"] = "ENTRY_RR_BELOW_MINIMUM"
             continue
+        if rejection and not retest_oi:
+            key_oi = paired_oi(sample, key)
+            other = "CE" if side > 0 else "PE"
+            close = context.get("close", spot)
+            distance = side * (signal["retest_extreme"] - signal["level"])
+            if distance > TARGET_RADIUS or side * (close - signal["level"]) <= 0:
+                evidence["decision"] = "RETEST_DID_NOT_REACH_DEFENDED_EDGE"
+                continue
+            if key_oi.get(defending_leg, 0) <= key_oi.get(other, 0):
+                evidence["decision"] = "RETEST_DEFENSE_NOT_DOMINANT"
+                continue
+        elif not rejection and "previous_close" in context and context["previous_close"] is not None:
+            prior = (state["map"] or {}).get("prior")
+            reclaim = prior[3 if side > 0 else 2] if prior else None
+            wall, other = ("CE", "PE") if side > 0 else ("PE", "CE")
+            key = min(window, key=lambda value: abs(value - target))
+            oi = paired_oi(sample, key)
+            if (reclaim is not None and side * (context["previous_close"] - reclaim) < 0
+                    and side * (context["close"] - reclaim) > 0 and abs(key - target) <= TARGET_RADIUS
+                    and oi.get(wall, 0) > oi.get(other, 0)
+                    and changes.get(key, {}).get(wall, 0) > 0 and earlier.get(key, {}).get(wall, 0) > 0):
+                evidence["decision"] = "RECLAIM_FACING_STRENGTHENING_BARRIER"
+                continue
         level_oi = breached_level_oi(signal, grid, window, changes)
         if level_oi:
             evidence["breached_level_oi"] = level_oi
@@ -2102,6 +2196,7 @@ def adjust_runner(state, bars, through, grid, spot, changes, earlier, observed_a
                 "active_at": position["target2_active_at"]}
     goals = spot_objectives(side, spot, available, state["map"], window, changes,
                             (context or {}).get("tests", ()), sample)
+    blocked_extension = None
     for target, label in goals:
         if side * (target - position["target"]) <= TARGET_RADIUS:
             continue
@@ -2115,6 +2210,23 @@ def adjust_runner(state, bars, through, grid, spot, changes, earlier, observed_a
             continue
         if not farther and supports(current, changes):
             continue
+        if farther and current is not None:
+            # Require confirmation at the existing target before replacing it. Approach
+            # within its strike's half-step, while the original alert can still fire.
+            strike = min(grid, key=lambda value: abs(value - current))
+            approach = [level for level in grid if side * (strike - level) > 0]
+            approach_width = min((abs(strike - level) for level in approach), default=0) / 2
+            distance = side * (current - spot)
+            previous_close = (context or {}).get("previous_close")
+            progress = previous_close is not None and side * (spot - previous_close) > 0
+            original_oi = supports(current, changes) and supports(current, earlier)
+            if not (TARGET_RADIUS < distance <= approach_width and progress and original_oi):
+                if blocked_extension is None:
+                    blocked_extension = {"reason": "T2_EXTENSION_WAITING_FOR_ORIGINAL_TARGET",
+                                         "current_t2": current, "candidate_t2": target,
+                                         "distance_to_original": distance, "approach_width": approach_width,
+                                         "price_progress": progress, "original_oi_confirmed": original_oi}
+                continue
         position.update(target2=target, target2_source=label, target2_active_at=observed_at.isoformat())
         position.pop("proposed_t2_touch", None)
         strike = min(grid, key=lambda value: abs(value - target))
@@ -2134,7 +2246,7 @@ def adjust_runner(state, bars, through, grid, spot, changes, earlier, observed_a
                 option_quote=event_option_quote(bid_reading, "BID"),
             )
         return adjustment
-    return None
+    return blocked_extension
 
 
 def run_market(
