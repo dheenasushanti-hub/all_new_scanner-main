@@ -27,7 +27,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPCookieProcessor, Request, build_opener, urlopen
 
-VERSION = "146.1.4"
+VERSION = "146.1.6"
 # Releases share this on-disk schema so positions and queued alerts survive upgrades.
 STATE_VERSION = "145.0.0"
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -497,6 +497,20 @@ def opening_band(grid: list[float], close: float) -> list[float]:
     return grid[max(0, index - 10) : index + 11]
 
 
+def nearby_oi_pivots(grid, close, closing):
+    """Keep nearby paired concentrations on either side of the prior close."""
+    pivots = []
+    for strike in option_window(grid, close):
+        call, put = closing.get((strike, "CE")), closing.get((strike, "PE"))
+        if call is None or put is None or call == put:
+            continue
+        side = "CE" if call > put else "PE"
+        pivots.append({"price": strike, "side": side,
+                       "role": "RESISTANCE" if side == "CE" else "SUPPORT",
+                       "closing_oi": max(call, put), "opposite_closing_oi": min(call, put)})
+    return pivots
+
+
 def opening_map(
     prior: Candle,
     expiry: str,
@@ -556,16 +570,9 @@ def opening_map(
                     }
                 )
         scores.extend(known)
-    close_index = atm_index(band, prior.close) if band else 0
-    local = band[max(0, close_index - 2):close_index + 3]
-    nearby = []
-    for strike in local:
-        if strike == prior.close:
-            continue
-        side, other, role = ("CE", "PE", "RESISTANCE") if strike > prior.close else ("PE", "CE", "SUPPORT")
-        if (strike, side) in closing and (strike, other) in closing and closing[strike, side] > closing[strike, other]:
-            nearby.append({"price": strike, "side": side, "role": role,
-                           "closing_oi": closing[strike, side], "opposite_closing_oi": closing[strike, other]})
+    pivots = nearby_oi_pivots(grid, prior.close, closing)
+    nearby = [p for p in pivots if (p["side"] == "CE" and p["price"] > prior.close)
+              or (p["side"] == "PE" and p["price"] < prior.close)]
     return {
         "session": prior.start.date().isoformat(),
         "expiry": expiry,
@@ -574,6 +581,7 @@ def opening_map(
         "prior": serialize_bar(prior),
         "levels": levels,
         "nearby_levels": nearby,
+        "nearby_pivots": pivots,
         "scores": scores,
         "missing": missing,
     }
@@ -1190,10 +1198,16 @@ def paired_oi(sample, strike):
     return {leg: legs[f"{strike:.1f}:{leg}"][1] for leg in ("CE", "PE") if f"{strike:.1f}:{leg}" in legs}
 
 
-def oi_boundary_breaks(context, through, spot, grid, window, previous, changes):
+def oi_boundary_breaks(context, through, spot, grid, window, previous, changes, mapping=None):
     close, before = context.get("close"), context.get("previous_close")
     if close is None or before is None:
         return []
+    mapping = mapping or {}
+    pivots = mapping.get("nearby_pivots")
+    if pivots is None and mapping.get("prior"):
+        closing = {(row["price"], row["side"]): row["closing_oi"] for row in mapping.get("scores", [])}
+        pivots = nearby_oi_pivots(grid, mapping["prior"][4], closing)
+    known = {row["price"]: row for row in pivots or ()}
     setups = []
     for strike in window:
         side = 1 if before <= strike < min(spot, close) else -1 if max(spot, close) < strike <= before else 0
@@ -1201,12 +1215,23 @@ def oi_boundary_breaks(context, through, spot, grid, window, previous, changes):
             continue
         wall, opposite = ("CE", "PE") if side > 0 else ("PE", "CE")
         oi = paired_oi(previous, strike)
-        if oi.get(wall, 0) <= oi.get(opposite, 0) or opposite not in oi:
+        live_barrier = len(oi) == 2 and oi[wall] > oi[opposite]
+        pivot = known.get(strike)
+        # A close across an established pivot can fail from either side. Require
+        # a prior close strictly on the other side for this additional route.
+        first_break = len(oi) == 2 and pivot and side * (before - strike) < 0
+        if not live_barrier and not first_break:
             continue
         setup = {"id": f"{through.isoformat()}:{side}", "at": through.isoformat(),
-                 "side": side, "kind": "CONTINUATION", "level": strike, "level_label": "LIVE_OI_BOUNDARY",
+                 "side": side, "kind": "CONTINUATION", "level": strike,
+                 "level_label": "LIVE_OI_BOUNDARY" if live_barrier else "PREOPEN_OI_PIVOT",
                  "scenario": "CONTINUOUS_BULLISH" if side > 0 else "CONTINUOUS_BEARISH",
                  "structure_at": (through - THREE).isoformat()}
+        if not live_barrier:
+            setup["preopen_pivot"] = pivot
+            ahead = [price for price in known if side * (price - strike) > 0]
+            if ahead:
+                setup["next_preopen_pivot"] = min(ahead, key=lambda value: side * value)
         if breached_level_oi(setup, grid, window, changes):
             setups.append(setup)
     return setups
@@ -1243,9 +1268,28 @@ def reversal_price_evidence(signal, context, spot, grid, changes, layered_oi):
     side = signal["side"]
     # Measure the recovery against the excursion from this candle's open
     # to its rejection extreme. Use the live spot to include the latest move.
-    midpoint = (context["open"] + signal["retest_extreme"]) / 2
-    evidence = {"retest_open": context["open"], "retest_midpoint": midpoint, "live_spot": spot}
-    if side * (spot - midpoint) < 0 and not layered_oi:
+    opened = signal.get("retest_open", context["open"])
+    midpoint = (opened + signal["retest_extreme"]) / 2
+    evidence = {"retest_open": opened, "retest_midpoint": midpoint, "live_spot": spot}
+    close = context.get("close", spot)
+    distance = min(side * (close - signal["level"]), side * (spot - signal["level"]))
+    zone_width = context.get("level_zone_width")
+    clear_rejection = layered_oi and zone_width is not None and distance > zone_width
+    levels = [candidate["level"] for candidate in context.get("price_candidates", ())
+              if candidate["kind"] == "CONTINUATION" and candidate["side"] == -side]
+    if "recovery_level" in signal:
+        levels.append(signal["recovery_level"])
+    level = max(levels, key=lambda value: side * value, default=None)
+    if (level is not None and min(side * (close - level), side * (spot - level)) <= 0
+            and not clear_rejection):
+        evidence["unreclaimed_break"] = level
+        return "OPPOSING_BREAK_NOT_RECLAIMED", evidence
+    # If the live recovery is still short of the midpoint, require independently
+    # observed price rejection: a failed probe through the edge and a fresh move
+    # away from the completed close. Layered OI can confirm that price evidence.
+    extreme = signal.get("invalidation", signal["retest_extreme"])
+    failed_probe = side * (extreme - signal["level"]) < 0 and side * (spot - close) > 0
+    if side * (spot - midpoint) < 0 and not (clear_rejection or (layered_oi and failed_probe)):
         return "RETEST_HAS_NOT_RECOVERED", evidence
 
     # A candle can bounce off one level and reject the level in its path.
@@ -1317,67 +1361,171 @@ def layered_continuation(side, spot, window, grid, mapping, sample, changes, ear
             "prior_obstacle_change_pct": earlier[obstacle]}
 
 
+def watch_key(side, family, level):
+    return f"{side}:{family}:{level:g}"
+
+
+def watch_identity(sample, strike):
+    legs = sample.get("legs", {})
+    return [(legs.get(f"{strike:.1f}:{side}") or [None])[0] for side in ("CE", "PE")]
+
+
+def watch_record(through, expiry, sample, spot_at, level, strike, side, evidence,
+                 *, signal=None, confirmed=False):
+    return {
+        "side": side, "level": level, "strike": strike, "expiry": expiry,
+        "source": sample.get("source", "UPSTOX"), "instruments": watch_identity(sample, strike),
+        "armed_at": through.isoformat(), "last_seen": through.isoformat(),
+        "last_supported": through.isoformat(), "seen_at": spot_at.isoformat(),
+        "confirmed_at": through.isoformat() if confirmed else None,
+        "oi": evidence, "signal": signal,
+    }
+
+
+def migrate_legacy_watches(watches):
+    """Keep the evidence and age of watches persisted by v146.1.4."""
+    for side in ("1", "-1"):
+        old = watches.pop(side, None)
+        if old:
+            strike = old["oi"]["obstacle_strike"]
+            watches.setdefault(watch_key(int(side), "BREAK", strike), {
+                "side": int(side), "level": strike, "strike": strike, "oi": old["oi"],
+                "armed_at": old["armed_at"], "last_seen": old["slot"], "last_supported": old["slot"],
+                "expiry": old["expiry"], "source": old["source"], "seen_at": old["seen_at"],
+                "confirmed_at": None, "signal": None,
+            })
+
+
 def advance_directional_watches(state, context, opens, through, expiry, spot_reading,
                                 grid, window, sample, changes, earlier):
-    """Keep comparable OI evidence between the approach and the spot break."""
-    if spot_reading is None or through <= opens:
+    """Retain comparable setup evidence until execution or explicit invalidation."""
+    if through <= opens:
         return [], {}
-    spot, spot_at = spot_reading
     watches = state.setdefault("setup_watches", {})
+    migrate_legacy_watches(watches)
     source = sample.get("source", "UPSTOX")
     triggers, audit = [], {}
     full_pair = len(window) == 5 and all(len(changes.get(k, {})) == 2 for k in window)
-    for side in (1, -1):
-        key = str(side)
-        old = watches.get(key)
-        if old:
-            level = old["oi"]["obstacle_strike"]
-            support = old["oi"]["defense_strike"]
-            armed_slot = timestamp(old["slot"])
-            stale = armed_slot + THREE < through or old["expiry"] != expiry
-            stale = stale or (bool(sample) and source != old["source"])
-            contradicted = directional_oi(changes.get(level, {}), -side)
-            lost_defense = side * (spot - support) < 0
-            if stale or contradicted or lost_defense:
-                audit[key] = {"status": "INVALIDATED", "watch": old,
-                              "reason": ("EXPIRED_OR_SOURCE_CHANGED" if stale else
-                                         "OPPOSING_OI" if contradicted else "DEFENSE_BROKEN")}
-                watches.pop(key, None)
-                old = None
-            elif (spot_at > timestamp(old["seen_at"]) and side * (spot - level) > 0
-                  and full_pair):
-                extreme = context.get("high" if side > 0 else "low")
-                rejected = any(test["level"] == level and
-                               test["role"] == ("RESISTANCE" if side > 0 else "SUPPORT")
-                               and side * (test["extreme"] - spot) >= 0 for test in context.get("tests", ()))
-                if not rejected and extreme is not None and (
-                    context.get("higher_high" if side > 0 else "lower_low")
-                    or side * (spot - extreme) > 0
-                ):
-                    triggers.append({
-                        "id": f"{through.isoformat()}:{side}", "at": through.isoformat(), "side": side,
-                        "scenario": "CONTINUOUS_BULLISH" if side > 0 else "CONTINUOUS_BEARISH",
-                        "kind": "WATCHED_LEVEL_BREAK", "level": level, "level_label": "CONFIRMED_OI_WATCH",
-                        "structure_at": old["armed_at"], "watch_oi": old["oi"],
-                    })
-                    audit[key] = {"status": "TRIGGERED", "watch": old,
-                                  "current_comparable_snapshot": full_pair}
-                    watches.pop(key, None)
-                    old = None
-        if full_pair:
-            support = layered_continuation(side, spot, window, grid, state["map"], sample, changes, earlier)
-            if support:
-                retained = old and old["oi"]["obstacle_strike"] == support["obstacle_strike"]
-                watches[key] = {
-                    "armed_at": old["armed_at"] if retained else through.isoformat(),
-                    "slot": through.isoformat(), "expiry": expiry, "source": source, "oi": support,
-                    "seen_at": spot_at.isoformat(),
-                }
-        if key not in audit and key in watches:
-            audit[key] = {"status": "WATCHING", "watch": watches[key]}
-    # Incomplete or delayed data is audited, but entries retain the five-leg
-    # comparison gate. A directional watch does not turn a missing pair into OI evidence.
+    if spot_reading:
+        spot, spot_at = spot_reading
+    for key, watch in list(watches.items()):
+        if through < timestamp(watch["last_seen"]):
+            continue
+        side, level, strike = watch["side"], watch["level"], watch["strike"]
+        signal = watch["signal"]
+        confirmed = watch["confirmed_at"]
+        close = context.get("close")
+        delta = changes.get(strike, {})
+        aligned = directional_oi(delta, side)
+        cancellation = None
+        if expiry != watch["expiry"] or (sample and source != watch["source"]):
+            cancellation = "EXPIRY_OR_SOURCE_CHANGED"
+        elif full_pair and strike in window and "instruments" in watch and (
+                watch["instruments"] != watch_identity(sample, strike)):
+            cancellation = "WATCH_INSTRUMENTS_CHANGED"
+        elif through > timestamp(watch["last_seen"]) + THREE or context.get("state") == "DATA_GAP":
+            cancellation = "SCAN_OR_CANDLE_GAP"
+        elif confirmed and through > timestamp(confirmed) + THREE:
+            cancellation = "CONFIRMED_ENTRY_WINDOW_ENDED"
+        elif directional_oi(delta, -side):
+            cancellation = "OPPOSING_OI"
+        elif confirmed and close is not None and side * (close - level) <= 0:
+            cancellation = "CONFIRMED_LEVEL_RECLAIMED"
+        elif spot_reading and not signal and side * (spot - watch["oi"]["defense_strike"]) < 0:
+            cancellation = "DEFENSE_BROKEN"
+        elif signal and signal["kind"] in REVERSAL_KINDS and close is not None and (
+                side * (close - signal["invalidation"]) < 0):
+            cancellation = "REJECTION_INVALIDATED"
+        elif not aligned and through > timestamp(watch["last_supported"]) + 2 * THREE:
+            cancellation = "OI_EVIDENCE_EXPIRED"
+        if cancellation:
+            audit[key] = {"status": "INVALIDATED", "reason": cancellation, "watch": watch}
+            del watches[key]
+            continue
+        if not spot_reading or not full_pair or close is None or strike not in window:
+            audit[key] = {"status": "WAITING_FOR_COMPARABLE_INPUTS", "watch": watch}
+            continue
+        watch.setdefault("instruments", watch_identity(sample, strike))
+        index = grid.index(strike)
+        neighbors = grid[max(0, index - 1):index] + grid[index + 1:index + 2]
+        adjacent = next((n for n in neighbors if directional_oi(changes.get(n, {}), side)), None)
+        relative = side * (delta["PE"] - delta["CE"])
+        mixed = relative > 0 and adjacent is not None
+        neutral = delta["PE"] == delta["CE"] == 0
+        supportive = aligned or mixed or (neutral and through <= timestamp(watch["last_supported"]) + THREE)
+        if aligned:
+            watch["last_supported"] = through.isoformat()
+        watch["last_seen"] = through.isoformat()
+        if not supportive:
+            audit[key] = {"status": "WAITING_FOR_OI_CONFIRMATION", "watch": watch}
+            continue
+        if side * (spot - level) <= 0 or side * (close - level) <= 0:
+            audit[key] = {"status": "WATCHING", "watch": watch}
+            continue
+        if signal and signal["kind"] in REVERSAL_KINDS:
+            blocked, evidence = reversal_price_evidence(signal, context, spot, grid, changes, None)
+            if blocked == "OPPOSING_BREAK_NOT_RECLAIMED":
+                signal["recovery_level"] = evidence["unreclaimed_break"]
+            price_ready = not blocked and side * (spot - signal["retest_extreme"]) > 0
+        else:
+            adverse = context["low" if side > 0 else "high"]
+            before = context.get("previous_close")
+            price_ready = side * (spot - adverse) >= 0 and (
+                confirmed or (before is not None and side * (before - level) <= 0)
+                or side * (adverse - level) <= 0)
+        if not price_ready:
+            audit[key] = {"status": "WAITING_FOR_PRICE_CONFIRMATION", "watch": watch}
+            continue
+        if not confirmed and spot_at <= timestamp(watch["seen_at"]):
+            continue
+        watch["confirmed_at"] = confirmed or through.isoformat()
+        candidate = dict(signal) if signal else {
+            "side": side, "kind": "WATCHED_LEVEL_BREAK", "level": level,
+            "level_label": "CONFIRMED_OI_WATCH", "structure_at": watch["armed_at"],
+            "scenario": "CONTINUOUS_BULLISH" if side > 0 else "CONTINUOUS_BEARISH",
+        }
+        candidate.update(id=f"{through.isoformat()}:{side}", at=through.isoformat(),
+                         watch_key=key, watch_oi=watch["oi"], retained_price=bool(confirmed))
+        triggers.append(candidate)
+        audit[key] = {"status": "TRIGGERED", "watch": watch,
+                      "oi_confirmation": "DIRECTIONAL" if aligned else "RELATIVE" if mixed else "NEUTRAL",
+                      "confirming_adjacent_strike": adjacent, "current_change_pct": delta}
+
+    if full_pair and spot_reading and context.get("state") != "DATA_GAP":
+        for side in (1, -1):
+            evidence = layered_continuation(side, spot, window, grid, state["map"], sample, changes, earlier)
+            if not evidence:
+                continue
+            level = evidence["obstacle_strike"]
+            key = watch_key(side, "BREAK", level)
+            if key not in watches:
+                watches[key] = watch_record(through, expiry, sample, spot_at, level, level, side, evidence)
+                audit.setdefault(key, {"status": "WATCHING", "watch": watches[key]})
     return triggers, audit
+
+
+def remember_qualified_setup(state, signal, evidence, grid, window, through, expiry, sample, spot_at,
+                              *, confirmed):
+    side, level = signal["side"], signal["level"]
+    family = "RETEST" if signal["kind"] in REVERSAL_KINDS else "BREAK"
+    key = signal.get("watch_key") or watch_key(side, family, level)
+    strike = min(grid, key=lambda k: abs(k - level))
+    if strike not in window:
+        return None
+    watches = state["setup_watches"]
+    old = watches.get(key)
+    if old is None:
+        watches[key] = watch_record(through, expiry, sample, spot_at, level, strike, side,
+                                    evidence, signal=dict(signal), confirmed=confirmed)
+    else:
+        if confirmed and old["confirmed_at"] is None:
+            old["confirmed_at"] = through.isoformat()
+        original = old["signal"]
+        if (original and "recovery_level" in signal and original["structure_at"] == signal["structure_at"]):
+            level = signal["recovery_level"]
+            original["recovery_level"] = max(level, original.get("recovery_level", level),
+                                             key=lambda value: side * value)
+    return key
 
 
 def opening_continuation(context, bars, through, mapping, spot):
@@ -1888,13 +2036,16 @@ def evaluate(state, bars, opens, through, deadline, contracts, expiry, spot_quot
               "position_action": management, "decision_errors": errors}
     if runner_stop is not None:
         result["runner_stop"] = runner_stop
+    missing = through > opens and bool(minutes_for(through) - {bar.start for bar in bars})
+    exited = management["action"] == "EXIT"
+    if exited:
+        state["setup_watches"].clear()
     watch_triggers, watch_audit = advance_directional_watches(
-        state, context, opens, through, expiry, spot_reading, grid, window, sample, changes, earlier,
+        state, context, opens, through, expiry, None if missing else spot_reading,
+        grid, window, sample, changes, earlier,
     ) if now < deadline else ([], {})
     if watch_audit:
         result["setup_watch"] = watch_audit
-    missing = through > opens and bool(minutes_for(through) - {bar.start for bar in bars})
-    exited = management["action"] == "EXIT"
     reverse_after_exit = (
         exited and spot_reading and management.get("observed_at")
         and timestamp(management["observed_at"]) <= through <= spot_reading[1]
@@ -1931,7 +2082,7 @@ def evaluate(state, bars, opens, through, deadline, contracts, expiry, spot_quot
     early = opening_continuation(context, bars, through, state["map"], spot)
     ordered_setups = [row for row in candidates if row["kind"] == "DOUBLE_REJECTION"]
     ordered_setups.extend(row for row in candidates if row["kind"] == "CONTINUATION")
-    ordered_setups.extend(oi_boundary_breaks(context, through, spot, grid, window, previous, changes))
+    ordered_setups.extend(oi_boundary_breaks(context, through, spot, grid, window, previous, changes, state["map"]))
     trend = context.get("trend_side", 0)
     layered = (layered_continuation(trend, spot, window, grid, state["map"], sample, changes, earlier)
                if trend and context["state"] != "SIDEWAYS" else None)
@@ -1972,6 +2123,11 @@ def evaluate(state, bars, opens, through, deadline, contracts, expiry, spot_quot
         last = state.get("last_v144_setup")
         last_exit = state.get("last_v144_exit")
         rejection = signal["kind"] in REVERSAL_KINDS
+        if rejection and "recovery_level" not in signal:
+            watch = state["setup_watches"].get(watch_key(side, "RETEST", signal["level"]))
+            saved = watch["signal"] if watch else None
+            if saved and saved["structure_at"] == structure and "recovery_level" in saved:
+                signal = {**signal, "recovery_level": saved["recovery_level"]}
         evidence = {"signal": signal, "strike_checks": []}
         evaluated.append(evidence)
         same_level = last and last["side"] == side and last["level"] == signal["level"]
@@ -1989,8 +2145,9 @@ def evaluate(state, bars, opens, through, deadline, contracts, expiry, spot_quot
             if side * (spot - level) <= 0 or side * (spot - adverse) < 0:
                 evidence["decision"] = "INTRADAY_BREAK_RECLAIMED"
                 continue
-            if side * (context["close"] - level) <= 0 or (
-                    signal["kind"] != "CONTINUATION" and side * (adverse - level) > 0):
+            boundary_confirmed = (signal["kind"] == "CONTINUATION" or signal.get("watch_key")
+                                  or side * (adverse - level) <= 0)
+            if side * (context["close"] - level) <= 0 or not boundary_confirmed:
                 evidence["decision"] = "WAITING_FOR_COMPLETED_BOUNDARY_BREAK"
                 continue
         if rejection and (side * (spot - signal["level"]) <= 0
@@ -2017,9 +2174,27 @@ def evaluate(state, bars, opens, through, deadline, contracts, expiry, spot_quot
             evidence["reversal_price"] = price_evidence
             if blocked:
                 evidence["decision"] = blocked
+                index = grid.index(key)
+                nearest = grid[max(0, index - 1):index] + grid[index + 1:index + 2]
+                key_oi = paired_oi(sample, key)
+                opposite = "CE" if side > 0 else "PE"
+                local_defense = (abs(signal["retest_extreme"] - signal["level"]) <= TARGET_RADIUS
+                        and key_oi.get(defending_leg, 0) > key_oi.get(opposite, 0)
+                        and between_tests.get(key, {}).get(defending_leg, 0) > 0
+                        and any(entry_oi(changes, key, k, side, False) for k in nearest))
+                if (blocked in {"RETEST_HAS_NOT_RECOVERED", "OPPOSING_BREAK_NOT_RECLAIMED"}
+                        and not held and not exited and (local_defense or retest_oi)):
+                    pending = {**signal, "retest_open": context["open"]}
+                    if "unreclaimed_break" in price_evidence:
+                        pending["recovery_level"] = price_evidence["unreclaimed_break"]
+                    watch = remember_qualified_setup(state, pending, {"retest_key": key}, grid, window,
+                                                     through, expiry, sample, spot_reading[1], confirmed=False)
+                    if watch:
+                        trace = result.setdefault("setup_watch", {}).setdefault(watch, {})
+                        trace.update(status="WATCHING_REJECTION", watch=state["setup_watches"][watch])
                 continue
-            if not retest_oi and (changes.get(key, {}).get(defending_leg, 0) <= 0
-                                  or between_tests.get(key, {}).get(defending_leg, 0) <= 0):
+            if not retest_oi and not signal.get("watch_oi") and (changes.get(key, {}).get(defending_leg, 0) <= 0
+                    or between_tests.get(key, {}).get(defending_leg, 0) <= 0):
                 evidence["decision"] = "RETEST_LEVEL_OI_NOT_DEFENDING"
                 continue
         goals = spot_objectives(side, spot, closed, state["map"], window, changes,
@@ -2031,6 +2206,13 @@ def evaluate(state, bars, opens, through, deadline, contracts, expiry, spot_quot
                     goal for goal in goals if abs(path - goal[0]) > 2 * TARGET_RADIUS
                 ]]
         goals = entry_objectives(side, spot, goals, window, sample, changes, earlier, state["map"])
+        checkpoint = signal.get("next_preopen_pivot")
+        if checkpoint is not None and (not goals or side * (checkpoint - goals[0][0]) < 0):
+            # The next known checkpoint bounds a first break of a pre-open pivot.
+            # Keep it for entry RR even if price has already run past it.
+            goals = [(checkpoint, "NEXT_PREOPEN_PIVOT"), *[
+                goal for goal in goals if side * (goal[0] - checkpoint) > 2 * TARGET_RADIUS
+            ]]
         defended = defended_entry_objectives(side, spot, context, window, changes, earlier, sample, retest_oi)
         if defended:
             evidence["defended_intraday_objectives"] = defended
@@ -2125,6 +2307,15 @@ def evaluate(state, bars, opens, through, deadline, contracts, expiry, spot_quot
         if selected:
             break
     if selected is None:
+        for attempt, _, _ in qualified:
+            candidate = dict(attempt["signal"])
+            if candidate["kind"] in REVERSAL_KINDS:
+                candidate.setdefault("retest_open", context.get("open", spot))
+            retained = remember_qualified_setup(state, candidate, {"quote_pending": True}, grid, window,
+                                                through, expiry, sample, spot_reading[1], confirmed=True)
+            if retained:
+                trace = result.setdefault("setup_watch", {}).setdefault(retained, {})
+                trace.update(status="WAITING_FOR_FRESH_QUOTE", watch=state["setup_watches"][retained])
         best = next((row for row in evaluated if row["strike_checks"]), None)
         if best is None:
             best = next((row for row in evaluated if row["decision"] == "ENTRY_RR_BELOW_MINIMUM"
@@ -2154,12 +2345,16 @@ def evaluate(state, bars, opens, through, deadline, contracts, expiry, spot_quot
         "monitored_through": cursor.isoformat(), "reward_risk": rr, "v144_plan": True, "fraction": 1.0,
     }
     state["position"] = position
+    state["setup_watches"].clear()
     state["last_v144_setup"] = {"side": side, "level": signal["level"], "structure": structure}
     state["consumed"].append(signal["id"])
     alert = event_id(
         state, "ENTRY", signal["scenario"], position, now, spot=spot,
         option_quote=event_option_quote((selected["ask"], timestamp(selected["quote_at"])), "ASK"),
     )
+    if signal.get("watch_key"):
+        trace = result.setdefault("setup_watch", {}).setdefault(signal["watch_key"], {})
+        trace.update(status="CONSUMED", position_id=position["id"], alert_id=alert)
     return {**result, "decision": "ENTRY", "selected_position": position, "alert_id": alert}
 
 
