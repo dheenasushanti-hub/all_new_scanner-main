@@ -1,4 +1,4 @@
-name: NIFTY scanner v146
+name: NIFTY scanner v147
 
 on:
   # Point both Cloudflare dispatches to this workflow: preopen at 08:51 and scan from 09:15 IST.
@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: v146 scanner operation
+        description: v147 scanner operation
         type: choice
         options: [scan, preopen, reconcile_flat, requeue_alert]
         default: scan
@@ -35,7 +35,7 @@ jobs:
     env:
       V146_MODE: live
       STATE_FILE: state/market_state_v145_live.json
-      NOTIFICATION_CLAIM_TOKEN: ${{ github.run_id }}:${{ github.run_attempt }}:v146
+      NOTIFICATION_CLAIM_TOKEN: ${{ github.run_id }}:${{ github.run_attempt }}:v147
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       OPERATION: ${{ inputs.operation }}
     steps:
@@ -51,8 +51,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(python market_scanner.py --version)" = "146.1.6"
-          python -m py_compile market_scanner.py
+          test "$(python market_scanner.py --version)" = "147.0.0"
+          python -m py_compile market_scanner.py selection.py
           test "$(git branch --show-current)" = "$DEFAULT_BRANCH"
           git fetch origin "$DEFAULT_BRANCH"
           test "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)"
@@ -91,7 +91,7 @@ jobs:
                   migrated = state.get("v142_position_handoff")
                   if migrated is None:
                       if state["position"]:
-                          raise SystemExit("Both v142 and v146 have open positions")
+                          raise SystemExit("Both v142 and v147 have open positions")
                       state["position"] = position
                       if state["day"] == old["day"]:
                           state["consumed"] = sorted(set(state["consumed"]) | set(old["consumed"]))
@@ -105,10 +105,12 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
 
-      - name: Run v146
+      - name: Run v147
         id: run
         env:
           UPSTOX_ANALYTICS_TOKEN: ${{ secrets.UPSTOX_ANALYTICS_TOKEN }}
+          NSE_GATEWAY_URL: ${{ vars.NSE_GATEWAY_URL }}
+          NSE_GATEWAY_TOKEN: ${{ secrets.NSE_GATEWAY_TOKEN }}
           VERIFIED_ID: ${{ inputs.verified_id }}
         shell: bash
         run: |
@@ -121,7 +123,7 @@ jobs:
             *) exit 1 ;;
           esac
 
-      - name: Persist v146 state and audit before SMTP
+      - name: Persist v147 state and audit before SMTP
         id: persisted
         if: ${{ always() && steps.release.outcome == 'success' }}
         shell: bash
@@ -129,10 +131,10 @@ jobs:
           set -euo pipefail
           if [[ -f "$STATE_FILE" ]]; then git add -f -- "$STATE_FILE"; fi
           shopt -s nullglob
-          audits=(audit/market_scan_v146_"${V146_MODE}"_*.jsonl)
+          audits=(audit/market_scan_v147_"${V146_MODE}"_*.jsonl)
           if (( ${#audits[@]} )); then git add -f -- "${audits[@]}"; fi
           if ! git diff --cached --quiet; then
-            git commit -m "Persist v146 $V146_MODE state and audit"
+            git commit -m "Persist v147 $V146_MODE state and audit"
             git push origin "HEAD:$DEFAULT_BRANCH"
           fi
 
@@ -146,7 +148,7 @@ jobs:
           python market_scanner.py --arm-delivery
           git add -f -- "$STATE_FILE"
           if ! git diff --cached --quiet; then
-            git commit -m "Arm v146 SMTP delivery"
+            git commit -m "Arm v147 SMTP delivery"
             git push origin "HEAD:$DEFAULT_BRANCH"
           fi
 
@@ -170,6 +172,6 @@ jobs:
           set -euo pipefail
           if [[ -f "$STATE_FILE" ]]; then git add -f -- "$STATE_FILE"; fi
           if ! git diff --cached --quiet; then
-            git commit -m "Persist v146 SMTP outcome"
+            git commit -m "Persist v147 SMTP outcome"
             git push origin "HEAD:$DEFAULT_BRANCH"
           fi

@@ -1,0 +1,229 @@
+"""Pure entry filters. All prices and risk distances are per unit, before tax."""
+
+from math import isfinite, sqrt
+from statistics import median
+
+MIN_RR = 1.05
+FLOW_PCT = 1.9
+LEGS = ("CE", "PE")
+
+
+def dominance(row):
+    call, put = (row["oi"][leg] for leg in LEGS)
+    return (put - call) / (put + call)
+
+
+def floor(history, expiry_day, vix):
+    """Use only prior comparable snapshots. Avoid a near-zero or extreme floor."""
+    base = median(history) / 2 if history else 0.10
+    stress = (0.025 if expiry_day else 0) + min(0.05, max(0, vix - 18) / 400)
+    return min(0.30, max(0.05, base) + stress)
+
+
+def writing(rows):
+    return {
+        leg: [
+            r["strike"]
+            for r in rows
+            if r["change_pct"][leg] >= FLOW_PCT
+            and r["indicative_premium_flow"].get(leg, {}).get("inference") == "WRITING_BUILDUP"
+        ]
+        for leg in LEGS
+    }
+
+
+def flow(row, side):
+    """Strengthening defense or retreat of opposing OI, net of adverse changes."""
+    own, defense = LEGS if side == 1 else LEGS[::-1]
+    d = row["change_pct"]
+    inferred = row["indicative_premium_flow"]
+    # A rising option with rising OI can be buying alongside writing
+    # on the other leg. Do not mislabel this as adverse writing.
+    if (
+        inferred.get(own, {}).get("inference") == "BUYING_BUILDUP"
+        and inferred.get(defense, {}).get("inference") == "WRITING_BUILDUP"
+        and d[defense] >= FLOW_PCT
+    ):
+        return d[defense] + d[own]
+    return d[defense] - d[own]
+
+
+def assess_oi(rows, side, minimum):
+    """Rows are sorted low to high with ATM in the middle. Never substitute ATM."""
+    own, defense = LEGS if side == 1 else LEGS[::-1]
+    writers = writing(rows)
+    result = []
+    for offset in (1, 2):
+        i = 2 - offset * side
+        r = rows[i]
+        k = r["strike"]
+        adjacent = [rows[j] for j in {2, i + side, i - side} if 0 <= j < 5]
+        supporting = [a["strike"] for a in adjacent if side * dominance(a) > 0 and flow(a, side) > 0]
+        margin = side * dominance(r)
+        gap = r["oi"][defense] - r["oi"][own]
+        fresh = flow(r, side)
+        change = r["indicative_premium_flow"].get(own, {}).get("premium_change", 0)
+        failures = []
+        if all(writers.values()):
+            failures.append("TWO_SIDED_WRITING")
+        if writers[own]:
+            failures.append("OPPOSING_WRITING")
+        if gap <= 0 or margin < minimum:
+            failures.append("INSUFFICIENT_OI_DOMINANCE")
+        if fresh <= 0:
+            failures.append("OI_DOMINANCE_WEAKENING")
+        if not supporting:
+            failures.append("NO_NEIGHBOUR_CONFIRMATION")
+        if change <= 0:
+            failures.append("NO_PREMIUM_EXPANSION")
+        result.append(
+            dict(
+                strike=k,
+                offset=offset,
+                gap=gap,
+                dominance=margin,
+                minimum=minimum,
+                fresh=fresh,
+                neighbours=sorted(supporting),
+                premium_change=change,
+                failures=failures,
+            )
+        )
+    return result
+
+
+def price_check(signal, context, minute, spot, expiry_day):
+    side = signal["side"]
+    if side * (minute.close - minute.open) <= 0:
+        return "UNCONFIRMED_LAST_MINUTE"
+    if any(side * (value - signal["level"]) <= 0 for value in (minute.close, spot)):
+        return "LEVEL_RECLAIMED"
+    if side * (spot - signal["invalidation"]) <= 0:
+        return "STRUCTURE_INVALID"
+    width = context["high"] - context["low"]
+    if width <= 0:
+        return "FLAT_BAR"
+    progress = side * (context["close"] - context["open"]) / width
+    if signal["kind"] == "CONTINUATION" and progress < (0.65 if expiry_day else 0.55):
+        return "WEAK_BREAKOUT"
+    if signal["kind"] != "CONTINUATION" and progress <= 0:
+        return "REJECTION_NOT_HELD"
+    if side * (spot - minute.close) > 0.5 * width:
+        return "LATE_EXTENSION"
+    return None
+
+
+def levels(side, spot, context, rows, reference, step):
+    """Nearest obstacles first. Never discard a close obstacle to improve RR."""
+    role = "RESISTANCE" if side == 1 else "SUPPORT"
+    pool = {p: name for p, name in reference}
+    for row in rows:
+        if side * dominance(row) < 0:
+            pool[row["strike"]] = "LIVE_OI"
+    for test in context.get("defended_intraday", []):
+        if test["role"] == role:
+            pool[test["level"]] = "DEFENDED_INTRADAY"
+    out = []
+    for price in sorted(pool, reverse=side < 0):
+        if side * (price - spot) <= 0:
+            continue
+        if out and abs(out[-1][0] - price) < 0.25 * step:
+            continue
+        out.append((price, pool[price]))
+    return out
+
+
+def expected_move(spot, vix, minutes):
+    return spot * vix / 100 * sqrt(max(0, minutes) / (252 * 375))
+
+
+def risk(row, side, spot, targets, vix, minutes, expiry_day, bid, ask, greeks, lot, fee):
+    """Conservative local Greek approximation, not a forecast or a fill."""
+    if not all(
+        type(greeks.get(k)) in (float, int) and isfinite(greeks[k])
+        for k in ("iv", "delta", "theta", "gamma", "volume")
+    ):
+        return "MISSING_GREEKS_OR_VOLUME"
+    iv = greeks["iv"]
+    delta = side * greeks["delta"]
+    theta = greeks["theta"]
+    gamma = greeks["gamma"]
+    volume = greeks["volume"]
+    if not (0 < iv <= 500 and 0 < delta <= 1 and -100000 < theta <= 0 and 0 <= gamma <= 1):
+        return "INVALID_GREEKS"
+    spread = ask - bid
+    if not 0 < bid <= ask or spread > min(1.5, ask * (0.01 if expiry_day else 0.015)) or volume < lot:
+        return "ILLIQUID"
+    if row["premium_change"] <= spread:
+        return "MOMENTUM_BELOW_SPREAD"
+    move = expected_move(spot, vix, minutes)
+    d1, d2 = (side * (level - spot) for level in targets)
+    if not 0 < d1 < d2 or d2 > move:
+        return "INSUFFICIENT_REMAINING_MOVE"
+    if expiry_day and gamma * d1 > 0.5:
+        return "EXPIRY_GAMMA_RISK"
+    # Charge time to T1 plus a spread and per-unit round trip cost allowance.
+    elapsed = max(3, minutes * (d1 / move) ** 2)
+    decay = abs(theta) * elapsed / 375
+    width = round(min(15.0, max(12.0, 12 + (iv - 12) * 0.12 + spread)), 2)
+    reward = delta * d1 - decay - spread - fee
+    rr = reward / (width + fee)
+    row.update(
+        iv=iv,
+        delta=delta,
+        volume=volume,
+        bid=bid,
+        ask=ask,
+        spread=spread,
+        remaining_move=move,
+        theta_cost=decay,
+        trail=width,
+        reward=reward,
+        rr=rr,
+    )
+    if ask <= width:
+        return "PREMIUM_BELOW_RISK"
+    if rr < MIN_RR or delta * d2 + theta * minutes / 375 - spread - fee <= reward:
+        return "NET_RR_OR_T2_DECAY"
+    return None
+
+
+def rank(rows):
+    eligible = [r for r in rows if not r["failures"]]
+    if not eligible:
+        return None
+    metrics = {
+        "gap": 0.18,
+        "dominance": 0.18,
+        "fresh": 0.14,
+        "momentum": 0.15,
+        "volume": 0.05,
+        "liquidity": 0.05,
+        "delta": 0.05,
+        "rr": 0.20,
+    }
+    for r in eligible:
+        r["momentum"] = r["premium_change"] / r["ask"]
+        r["liquidity"] = 1 / (1 + r["spread"])
+    maxima = {k: max(r[k] for r in eligible) for k in metrics}
+    for r in eligible:
+        r["score"] = sum(w * r[k] / maxima[k] for k, w in metrics.items())
+    return max(eligible, key=lambda r: (r["score"], r["gap"], -r["offset"]))
+
+
+def protection(p, spot, premium):
+    """Stop priority on simultaneous closes. Caller persists and emits alerts."""
+    if premium is not None:
+        p["peak"] = max(p["peak"], premium)
+        p["premium_stop"] = max(p["premium_stop"], round(p["peak"] - p["trail"], 2))
+        if premium <= p["premium_stop"]:
+            return "PREMIUM_STOP"
+    if spot is not None:
+        side = p["side"]
+        if side * (spot - p["stop"]) <= 0:
+            return "STRUCTURAL_STOP"
+        if side * (spot - p["target2"]) >= 0:
+            return "T2_REACHED"
+        if not p["target1_hit"] and side * (spot - p["target"]) >= 0:
+            return "T1"
+    return "HOLD" if spot is not None and premium is not None else "DATA_GAP"
