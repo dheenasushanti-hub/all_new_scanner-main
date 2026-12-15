@@ -133,6 +133,22 @@ def levels(side, spot, context, rows, reference, step):
     return out
 
 
+def screen_setup(signal, context, minute, spot, expiry_day, rows, minimum, references, step):
+    """One set of gates for historical and current decisions, before quotes."""
+    side = signal["side"]
+    goals = levels(side, spot, context, rows, references, step)[:2]
+    checks = assess_oi(rows, side, minimum)
+    reason = price_check(signal, context, minute, spot, expiry_day)
+    if reason is None:
+        if len(goals) < 2:
+            reason = "TWO_OBJECTIVES_REQUIRED"
+        elif side * (goals[0][0] - spot) < 12 * MIN_RR:
+            reason = "OBSTACLE_INSIDE_MINIMUM_REWARD"
+        elif all(r["failures"] for r in checks):
+            reason = "NO_ELIGIBLE_STRIKE"
+    return dict(decision=reason or "AWAITING_QUOTES", objectives=goals, strike_checks=checks)
+
+
 def expected_move(spot, vix, minutes):
     return spot * vix / 100 * sqrt(max(0, minutes) / (252 * 375))
 
@@ -163,8 +179,12 @@ def risk(row, side, spot, targets, vix, minutes, expiry_day, bid, ask, greeks, l
     if expiry_day and gamma * d1 > 0.5:
         return "EXPIRY_GAMMA_RISK"
     # Charge time to T1 plus a spread and per-unit round trip cost allowance.
-    elapsed = max(3, minutes * (d1 / move) ** 2)
+    # Apply the same time model to both objectives. The session deadline is
+    # an upper bound, not the assumed time of every T2 touch.
+    elapsed, elapsed2 = (min(minutes, max(3, minutes * (d / move) ** 2)) for d in (d1, d2))
     decay = abs(theta) * elapsed / 375
+    decay2 = abs(theta) * elapsed2 / 375
+    reward2 = delta * d2 - decay2 - spread - fee
     width = round(min(15.0, max(12.0, 12 + (iv - 12) * 0.12 + spread)), 2)
     reward = delta * d1 - decay - spread - fee
     rr = reward / (width + fee)
@@ -177,13 +197,17 @@ def risk(row, side, spot, targets, vix, minutes, expiry_day, bid, ask, greeks, l
         spread=spread,
         remaining_move=move,
         theta_cost=decay,
+        theta_cost_t2=decay2,
+        minutes_t1=elapsed,
+        minutes_t2=elapsed2,
+        reward_t2=reward2,
         trail=width,
         reward=reward,
         rr=rr,
     )
     if ask <= width:
         return "PREMIUM_BELOW_RISK"
-    if rr < MIN_RR or delta * d2 + theta * minutes / 375 - spread - fee <= reward:
+    if rr < MIN_RR or reward2 <= reward:
         return "NET_RR_OR_T2_DECAY"
     return None
 

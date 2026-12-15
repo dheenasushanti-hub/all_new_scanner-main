@@ -1688,25 +1688,13 @@ def entry_scan(
         ):
             ev["decision"] = "FRESH_STRUCTURE_REQUIRED"
             continue
-        goals = selection.levels(side, spot, context, rows, references, step)
-        ev.update(objectives=goals[:2])
-        reason = selection.price_check(signal, context, closed[-1], spot, expiry_day)
-        if reason:
-            ev["decision"] = reason
-            continue
-        checks = selection.assess_oi(rows, side, minimum)
-        ev.update(strike_checks=checks)
-        if len(goals) < 2:
-            ev["decision"] = "TWO_OBJECTIVES_REQUIRED"
-            continue
-        if side * (goals[0][0] - spot) < 12 * selection.MIN_RR:
-            ev["decision"] = "OBSTACLE_INSIDE_MINIMUM_REWARD"
-            continue
-        if not any(not r["failures"] for r in checks):
-            ev["decision"] = "NO_ELIGIBLE_STRIKE"
-            continue
-        qualified.append(ev)
-        ev["decision"] = "AWAITING_QUOTES"
+        ev.update(
+            selection.screen_setup(
+                signal, context, closed[-1], spot, expiry_day, rows, minimum, references, step
+            )
+        )
+        if ev["decision"] == "AWAITING_QUOTES":
+            qualified.append(ev)
     if not qualified:
         return skip(result["setup_checks"][0]["decision"])
     if len({ev["signal"]["side"] for ev in qualified}) > 1:
@@ -1749,7 +1737,8 @@ def entry_scan(
             or fresh[1] < live[1]
             or option_window(grid, fresh[0]) != window
             or abs(fresh[0] - spot) > step * 0.1
-            or side * (fresh[0] - signal["level"]) <= 0
+            or selection.price_check(signal, context, closed[-1], fresh[0], expiry_day)
+            or selection.levels(side, fresh[0], context, rows, references, step)[:2] != ev["objectives"]
             or any(
                 min(spot, fresh[0]) <= price <= max(spot, fresh[0]) and price != spot
                 for price, _ in references

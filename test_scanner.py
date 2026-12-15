@@ -107,6 +107,22 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(r["decision"], "ENTRY", r)
         return self.state["position"]
 
+    def test_last_quote_cannot_chase_extension(self):
+        # The completed bar closes at 26005 with a 32-point range.
+        self.api.spot = 26020
+        original = self.api.quotes
+
+        def refresh(keys):
+            data = original(keys)
+            if m.INDIA_VIX not in keys:
+                data[m.INDEX]["last_price"] = 26022
+            return data
+
+        self.api.quotes = refresh
+        self.assertEqual(self.run_at(3)["decision"], "ENTRY_MOVED_OR_EXPIRED")
+        self.assertIsNone(self.state["position"])
+        self.assertFalse(self.state["outbox"])
+
     def test_integration(self):
         p = self.enter()
         self.assertEqual(p["strike"], 25950)
@@ -548,6 +564,32 @@ class Logic(unittest.TestCase):
         self.assertEqual(check(delta=-0.5), "INVALID_GREEKS")
         self.assertEqual(check(iv=float("nan")), "MISSING_GREEKS_OR_VOLUME")
         self.assertIsNone(check())
+
+    def test_independent_target_decay(self):
+        greeks = dict(iv=16, delta=0.75, theta=-60, gamma=0.001, volume=200)
+        for side in (1, -1):
+            r = {"premium_change": 4}
+            greeks["delta"] = 0.75 * side
+            self.assertIsNone(
+                s.risk(
+                    r,
+                    side,
+                    26000,
+                    (26000 + 40 * side, 26000 + 70 * side),
+                    16,
+                    300,
+                    False,
+                    99.8,
+                    100,
+                    greeks,
+                    65,
+                    0.75,
+                )
+            )
+            self.assertLess(r["minutes_t1"], r["minutes_t2"])
+            self.assertLess(r["minutes_t2"], 300)
+            self.assertAlmostEqual(r["theta_cost_t2"], 60 * r["minutes_t2"] / 375)
+            self.assertGreater(r["reward_t2"], r["reward"])
 
     def test_close_boundary(self):
         self.assertEqual(m.decision_close(OPEN, OPEN + 3 * M), OPEN)

@@ -5,7 +5,9 @@
     "audit_rows": 121,
     "counts": {
       "raw_chains": 120,
-      "legs_parsed": 6240
+      "legs_parsed": 6240,
+      "oi_invariant_checks": 476,
+      "paired_windows": 119
     },
     "examples": []
   },

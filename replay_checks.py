@@ -43,18 +43,19 @@ def historical_prices(record, revision, rows, minimum):
             continue
         ref = [(l.price, l.label) for l in m.market_levels(data["map"])]
         ref.append((data["map"]["prior"][4], "PRIOR_CLOSE"))
-        targets = selection.levels(side, spot, market, rows, ref, data["map"]["strike_step"])[:2]
-        checks = selection.assess_oi(rows, side, minimum)
-        reason = selection.price_check(
-            signal, market, bars[-1], spot, record["selected_expiry"] == record["at"][:10]
+        result = selection.screen_setup(
+            signal,
+            market,
+            bars[-1],
+            spot,
+            record["selected_expiry"] == record["at"][:10],
+            rows,
+            minimum,
+            ref,
+            data["map"]["strike_step"],
         )
-        if not reason and len(targets) < 2:
-            reason = "TWO_OBJECTIVES_REQUIRED"
-        if not reason and side * (targets[0][0] - spot) < 12 * selection.MIN_RR:
-            reason = "OBSTACLE_INSIDE_MINIMUM_REWARD"
-        if not reason and all(c["failures"] for c in checks):
-            reason = "NO_OI_PASS"
-        outcomes.append(reason or "NEEDS_QUOTES_AND_GREEKS")
+        reason = result["decision"]
+        outcomes.append("NEEDS_QUOTES_AND_GREEKS" if reason == "AWAITING_QUOTES" else reason)
     return sorted(set(outcomes)) or ["NO_PRICE_SETUP"]
 
 
@@ -79,6 +80,7 @@ def screen(day, rev):
     stats = Counter()
     examples = []
     if day == 4:
+        samples = {}
         for record in records:
             if "input_recording" not in record:
                 continue
@@ -86,10 +88,40 @@ def screen(day, rev):
             calls = {c["name"]: c.get("result") for c in data["calls"]}
             if calls.get("chain"):
                 stats["raw_chains"] += 1
-                for leg in calls["chain"]:
-                    if leg.get("oi") is not None and leg.get("ltp"):
-                        m.oi_sample([leg], leg["expiry"], m.timestamp(data["scan_started_at"]))
-                        stats["legs_parsed"] += 1
+                chain = calls["chain"]
+                meta = data["result"].get("oi") or {}
+                if not meta.get("at") or not meta.get("expiry"):
+                    continue
+                sample = m.oi_sample(chain, meta["expiry"], m.timestamp(meta["at"]))
+                stats["legs_parsed"] += len(sample["legs"])
+                samples[meta["at"]] = sample
+                old = samples.get(meta.get("baseline"))
+                spot = data["result"].get("first_index_spot")
+                if not old or not spot or not meta.get("through"):
+                    continue
+                slot = m.timestamp(meta["through"])
+                if not m.snapshot_in_slot(old, slot - m.THREE) or not m.snapshot_in_slot(sample, slot):
+                    continue
+                window = m.option_window(sorted({leg["strike"] for leg in chain}), spot)
+                changes = m.compare_chain(sample, old, window)
+                if len(window) != 5 or any(len(changes.get(k, {})) != 2 for k in window):
+                    continue
+                rows = [m.strike_oi_evidence(k, sample, old, changes, {}) for k in window]
+                if any(min(row["oi"].values()) <= 0 for row in rows):
+                    continue
+                # India VIX is absent in these recordings. Check invariants
+                # across both limits of the allowed floor without inventing VIX.
+                for side in (1, -1):
+                    for minimum in (0.05, 0.30):
+                        checks = selection.assess_oi(rows, side, minimum)
+                        assert [r["strike"] for r in checks] == [window[2 - side], window[2 - 2 * side]]
+                        for r in checks:
+                            if not r["failures"]:
+                                assert r["dominance"] >= minimum and r["gap"] > 0 and r["fresh"] > 0
+                                assert r["premium_change"] > 0 and r["neighbours"]
+                                assert not selection.writing(rows)["CE" if side == 1 else "PE"]
+                        stats["oi_invariant_checks"] += 1
+                stats["paired_windows"] += 1
     else:
         name = [name for name in files if name.startswith("state/")][-1]
         state = json.loads(git("show", rev + ":" + name))
