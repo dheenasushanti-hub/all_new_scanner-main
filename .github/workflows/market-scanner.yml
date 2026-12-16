@@ -51,8 +51,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(python market_scanner.py --version)" = "147.1.0"
-          python -m py_compile market_scanner.py selection.py
+          test "$(python market_scanner.py --version)" = "147.1.1"
+          python -m py_compile market_scanner.py
           test "$(git branch --show-current)" = "$DEFAULT_BRANCH"
           git fetch origin "$DEFAULT_BRANCH"
           test "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)"

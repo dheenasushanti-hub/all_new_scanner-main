@@ -20,15 +20,15 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from email.message import EmailMessage
 from hashlib import sha256
+from math import isfinite, sqrt
 from pathlib import Path
+from statistics import median
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
-import selection
-
-VERSION = "147.1.0"
+VERSION = "147.1.1"
 # Releases share this on-disk schema so positions and queued alerts survive upgrades.
 STATE_VERSION = "145.0.0"
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -1580,6 +1580,309 @@ def audit_runner_stop(position, bid_reading):
     }
 
 
+# Strike selection and risk management. Prices are per unit.
+MIN_RR = 1.05
+LEGS = ("CE", "PE")
+
+
+def dominance(row):
+    call, put = (row["oi"][leg] for leg in LEGS)
+    return (put - call) / (put + call)
+
+
+def floors(history, rows):
+    """Require typical strength for this strike or the current expiry window.
+
+    The local median caps the requirement when a strike was much farther
+    from ATM earlier in the session. A missing baseline cannot qualify.
+    """
+    local = median(abs(dominance(r)) for r in rows)
+    return {k: min(median(values), local) if values else 1.0 for k, values in history.items()}
+
+
+def writing(rows):
+    return {
+        leg: [
+            r["strike"]
+            for r in rows
+            if r["change_pct"][leg] > 0
+            and r["indicative_premium_flow"].get(leg, {}).get("inference") == "WRITING_BUILDUP"
+        ]
+        for leg in LEGS
+    }
+
+
+def flow(row, side):
+    """Strengthening defense or retreat of opposing OI, net of adverse changes."""
+    own, defense = LEGS if side == 1 else LEGS[::-1]
+    d = row["change_pct"]
+    inferred = row["indicative_premium_flow"]
+    # A rising option with rising OI can be buying alongside writing
+    # on the other leg. Do not mislabel this as adverse writing.
+    if (
+        inferred.get(own, {}).get("inference") == "BUYING_BUILDUP"
+        and inferred.get(defense, {}).get("inference") == "WRITING_BUILDUP"
+        and d[defense] > 0
+    ):
+        return d[defense] + d[own]
+    return d[defense] - d[own]
+
+
+def assess_oi(rows, side, minimum):
+    """Rows are sorted low to high with ATM in the middle. Never substitute ATM."""
+    own, defense = LEGS if side == 1 else LEGS[::-1]
+    writers = writing(rows)
+    result = []
+    for offset in (1, 2):
+        i = 2 - offset * side
+        r = rows[i]
+        k = r["strike"]
+        adjacent = [rows[j] for j in {2, i + side, i - side} if 0 <= j < 5]
+        supporting = [a["strike"] for a in adjacent if side * dominance(a) > 0 and flow(a, side) > 0]
+        # Neighbours corroborate direction. The purchased strike itself
+        # must still pass both absolute and relative OI requirements.
+        if not supporting and len(adjacent) >= 2:
+            recent = [
+                a["strike"]
+                for a in adjacent
+                if a["strike"] in writers[defense]
+                and a["indicative_premium_flow"].get(own, {}).get("premium_change", 0) > 0
+                and flow(a, side) > 0
+            ]
+            if len(recent) >= 2:
+                supporting = recent
+        threshold = minimum[k] if isinstance(minimum, dict) else minimum
+        margin = side * dominance(r)
+        gap = r["oi"][defense] - r["oi"][own]
+        fresh = flow(r, side)
+        change = r["indicative_premium_flow"].get(own, {}).get("premium_change", 0)
+        failures = []
+        if all(writers.values()):
+            failures.append("TWO_SIDED_WRITING")
+        if writers[own]:
+            failures.append("OPPOSING_WRITING")
+        if gap <= 0 or margin < threshold:
+            failures.append("INSUFFICIENT_OI_DOMINANCE")
+        if fresh <= 0:
+            failures.append("OI_DOMINANCE_WEAKENING")
+        if not supporting:
+            failures.append("NO_NEIGHBOUR_CONFIRMATION")
+        if change <= 0:
+            failures.append("NO_PREMIUM_EXPANSION")
+        result.append(
+            dict(
+                strike=k,
+                offset=offset,
+                gap=gap,
+                dominance=margin,
+                minimum=threshold,
+                fresh=fresh,
+                neighbours=sorted(supporting),
+                premium_change=change,
+                failures=failures,
+            )
+        )
+    return result
+
+
+def price_check(signal, context, minute, spot, expiry_day):
+    side = signal["side"]
+    if side * (minute.close - minute.open) <= 0:
+        return "UNCONFIRMED_LAST_MINUTE"
+    if any(side * (value - signal["level"]) <= 0 for value in (minute.close, spot)):
+        return "LEVEL_RECLAIMED"
+    if "confirmation_level" in signal and side * (spot - signal["confirmation_level"]) <= 0:
+        return "REVERSAL_NOT_CONFIRMED"
+    structure = context.get("recent_structure", {})
+    if structure.get("breakout") == side:
+        boundary = structure["high" if side == 1 else "low"]
+        if side * (spot - boundary) <= 0:
+            return "BREAKOUT_RECLAIMED"
+    if side * (spot - signal["invalidation"]) <= 0:
+        return "STRUCTURE_INVALID"
+    if context["high"] <= context["low"]:
+        return "FLAT_BAR"
+    if side * (context["close"] - context["open"]) <= 0:
+        return "DIRECTION_NOT_CONFIRMED"
+    previous = context.get("previous_close")
+    if previous is not None and side * (context["close"] - previous) <= 0:
+        return "NO_CLOSE_FOLLOW_THROUGH"
+    return None
+
+
+def weakening_wall(row, side):
+    """Only demote an OI-only barrier with two corroborated changes in positioning."""
+    own, defense = LEGS if side == 1 else LEGS[::-1]
+    # A relative shift can coexist with a growing absolute wall. Compare
+    # the actual OI gap as well, using the chain before this scan.
+    prior = row.get("prior_oi", {})
+    if not prior.get(own) or not prior.get(defense):
+        return False
+    if row["oi"][own] - row["oi"][defense] >= prior[own] - prior[defense]:
+        return False
+    for deltas, movement in (
+        (row["change_pct"], row["indicative_premium_flow"]),
+        (row.get("prior_change_pct", {}), row.get("prior_flow", {})),
+    ):
+        if (
+            movement.get(defense, {}).get("inference") != "WRITING_BUILDUP"
+            or movement.get(own, {}).get("premium_change", 0) <= 0
+            or deltas.get(defense, 0) <= 0
+            or deltas.get(defense, 0) <= deltas.get(own, 0)
+        ):
+            return False
+    return True
+
+
+def levels(side, spot, context, rows, reference, step):
+    """Nearest obstacles first. Never discard a close obstacle to improve RR."""
+    role = "RESISTANCE" if side == 1 else "SUPPORT"
+    pool = {p: name for p, name in reference}
+    for row in rows:
+        if side * dominance(row) < 0 and not weakening_wall(row, side):
+            pool[row["strike"]] = "LIVE_OI"
+    for test in context.get("defended_intraday", []):
+        if test["role"] == role:
+            pool[test["level"]] = "DEFENDED_INTRADAY"
+    out = []
+    for price in sorted(pool, reverse=side < 0):
+        if side * (price - spot) <= 0:
+            continue
+        if out and abs(out[-1][0] - price) < 0.25 * step:
+            continue
+        out.append((price, pool[price]))
+    return out
+
+
+def screen_setup(signal, context, minute, spot, expiry_day, rows, minimum, references, step):
+    """One set of gates for historical and current decisions, before quotes."""
+    side = signal["side"]
+    goals = levels(side, spot, context, rows, references, step)[:2]
+    checks = assess_oi(rows, side, minimum)
+    reason = price_check(signal, context, minute, spot, expiry_day)
+    if reason is None:
+        # For opening reversals the signal only becomes actionable beyond
+        # the confirmation extreme. Never roll past the first target after that.
+        anchor = context["close"]
+        if side * (signal.get("confirmation_level", anchor) - anchor) > 0:
+            anchor = signal["confirmation_level"]
+        original = levels(side, anchor, context, rows, references, step)
+        if original and side * (spot - original[0][0]) >= 0:
+            goals = original[:2]
+            reason = "FIRST_OBJECTIVE_ALREADY_REACHED"
+        elif len(goals) < 2:
+            reason = "TWO_OBJECTIVES_REQUIRED"
+        elif side * (goals[0][0] - spot) < 12 * MIN_RR:
+            reason = "OBSTACLE_INSIDE_MINIMUM_REWARD"
+        elif all(r["failures"] for r in checks):
+            reason = "NO_ELIGIBLE_STRIKE"
+    return dict(decision=reason or "AWAITING_QUOTES", objectives=goals, strike_checks=checks)
+
+
+def expected_move(spot, vix, minutes):
+    return spot * vix / 100 * sqrt(max(0, minutes) / (252 * 375))
+
+
+def risk(row, side, spot, targets, vix, minutes, expiry_day, bid, ask, greeks, lot, fee):
+    """Conservative local Greek approximation, not a forecast or a fill."""
+    if not all(
+        type(greeks.get(k)) in (float, int) and isfinite(greeks[k])
+        for k in ("iv", "delta", "theta", "gamma", "volume")
+    ):
+        return "MISSING_GREEKS_OR_VOLUME"
+    iv = greeks["iv"]
+    delta = side * greeks["delta"]
+    theta = greeks["theta"]
+    gamma = greeks["gamma"]
+    volume = greeks["volume"]
+    if not (0 < iv <= 500 and 0 < delta <= 1 and -100000 < theta <= 0 and 0 <= gamma <= 1):
+        return "INVALID_GREEKS"
+    spread = ask - bid
+    if not 0 < bid <= ask or spread > min(1.5, ask * (0.01 if expiry_day else 0.015)) or volume < lot:
+        return "ILLIQUID"
+    if row["premium_change"] <= spread:
+        return "MOMENTUM_BELOW_SPREAD"
+    move = expected_move(spot, vix, minutes)
+    d1, d2 = (side * (level - spot) for level in targets)
+    if not 0 < d1 < d2 or d2 > move:
+        return "INSUFFICIENT_REMAINING_MOVE"
+    if expiry_day and gamma * d1 > 0.5:
+        return "EXPIRY_GAMMA_RISK"
+    # Charge time to T1 plus a spread and per-unit round trip cost allowance.
+    # Apply the same time model to both objectives. The session deadline is
+    # an upper bound, not the assumed time of every T2 touch.
+    elapsed, elapsed2 = (min(minutes, max(3, minutes * (d / move) ** 2)) for d in (d1, d2))
+    decay = abs(theta) * elapsed / 375
+    decay2 = abs(theta) * elapsed2 / 375
+    reward2 = delta * d2 - decay2 - spread - fee
+    width = round(min(15.0, max(12.0, 12 + (iv - 12) * 0.12 + spread)), 2)
+    reward = delta * d1 - decay - spread - fee
+    rr = reward / (width + fee)
+    row.update(
+        iv=iv,
+        delta=delta,
+        volume=volume,
+        bid=bid,
+        ask=ask,
+        spread=spread,
+        remaining_move=move,
+        theta_cost=decay,
+        theta_cost_t2=decay2,
+        minutes_t1=elapsed,
+        minutes_t2=elapsed2,
+        reward_t2=reward2,
+        trail=width,
+        reward=reward,
+        rr=rr,
+    )
+    if ask <= width:
+        return "PREMIUM_BELOW_RISK"
+    if rr < MIN_RR or reward2 <= reward:
+        return "NET_RR_OR_T2_DECAY"
+    return None
+
+
+def rank(rows):
+    eligible = [r for r in rows if not r["failures"]]
+    if not eligible:
+        return None
+    metrics = {
+        "gap": 0.18,
+        "dominance": 0.18,
+        "fresh": 0.14,
+        "momentum": 0.15,
+        "volume": 0.05,
+        "liquidity": 0.05,
+        "delta": 0.05,
+        "rr": 0.20,
+    }
+    for r in eligible:
+        r["momentum"] = r["premium_change"] / r["ask"]
+        r["liquidity"] = 1 / (1 + r["spread"])
+    maxima = {k: max(r[k] for r in eligible) for k in metrics}
+    for r in eligible:
+        r["score"] = sum(w * r[k] / maxima[k] for k, w in metrics.items())
+    return max(eligible, key=lambda r: (r["score"], r["gap"], -r["offset"]))
+
+
+def protection(p, spot, premium):
+    """Stop priority on simultaneous closes. Caller persists and emits alerts."""
+    if premium is not None:
+        p["peak"] = max(p["peak"], premium)
+        p["premium_stop"] = max(p["premium_stop"], round(p["peak"] - p["trail"], 2))
+        if premium <= p["premium_stop"]:
+            return "PREMIUM_STOP"
+    if spot is not None:
+        side = p["side"]
+        if side * (spot - p["stop"]) <= 0:
+            return "STRUCTURAL_STOP"
+        if side * (spot - p["target2"]) >= 0:
+            return "T2_REACHED"
+        if not p["target1_hit"] and side * (spot - p["target"]) >= 0:
+            return "T1"
+    return "HOLD" if spot is not None and premium is not None else "DATA_GAP"
+
+
 def manage_closes(state, bars, option_bars, through, now, deadline):
     p = state["position"]
     if now >= deadline or timestamp(p["opened_at"]).date() < now.date():
@@ -1593,7 +1896,7 @@ def manage_closes(state, bars, option_bars, through, now, deadline):
         spot, premium = spot_by_time.get(at), premium_by_time.get(at)
         previous = p["premium_stop"]
         updated = p.copy()
-        outcome = selection.protection(updated, spot, premium)
+        outcome = protection(updated, spot, premium)
         info = dict(
             spot=spot,
             observed_at=at.isoformat(),
@@ -1606,7 +1909,7 @@ def manage_closes(state, bars, option_bars, through, now, deadline):
             # against a current stop or spot T2 if an earlier close is missing.
             current = spot_by_time.get(through)
             last = premium_by_time.get(through)
-            decision = selection.protection(p.copy(), current, last)
+            decision = protection(p.copy(), current, last)
             if decision in ("PREMIUM_STOP", "STRUCTURAL_STOP", "T2_REACHED"):
                 return close_position(
                     state,
@@ -1658,10 +1961,10 @@ def oi_floors(samples, rows, through, source, expiry):
         if at.date() != through.date() or at >= through:
             continue
         for k, values in history.items():
-            c, p = (sample["legs"].get(f"{k:.1f}:{leg}", [None, 0])[1] for leg in selection.LEGS)
+            c, p = (sample["legs"].get(f"{k:.1f}:{leg}", [None, 0])[1] for leg in LEGS)
             if min(c, p) > 0:
                 values.append(abs(c - p) / (c + p))
-    return selection.floors(history, rows)
+    return floors(history, rows)
 
 
 def window_evidence(samples, through, expiry, sample, previous, window, changes):
@@ -1675,6 +1978,55 @@ def window_evidence(samples, through, expiry, sample, previous, window, changes)
             row["prior_flow"] = prior["indicative_premium_flow"]
             row["prior_oi"] = prior["oi"]
     return rows
+
+
+# Store only parsed market data in the existing daily audit. Keep the
+# rolling OI cache small and never record raw HTTP responses or credentials.
+CHAIN_FIELDS = (
+    "instrument_key", "strike", "side", "oi", "ltp", "bid", "ask",
+    "volume", "iv", "delta", "gamma", "theta",
+)
+
+
+def chain_record(sample, contracts):
+    if not sample:
+        return None
+    lots = {c["instrument_key"]: c["lot_size"] for c in contracts}
+    return {
+        "source": sample["source"],
+        "received_at": sample["received_at"],
+        "expiry": sample["expiry"],
+        "columns": [*CHAIN_FIELDS, "lot_size"],
+        "rows": [
+            [*(row.get(field) for field in CHAIN_FIELDS), lots.get(row["instrument_key"])]
+            for row in sample["quotes"].values()
+        ],
+    }
+
+
+def recorded_quote(quote):
+    if not quote:
+        return None
+    return {k: quote[k] for k in ("timestamp", "last_price", "bid", "ask") if k in quote}
+
+
+def scan_record(through, bars, option_bars, position, sample, contracts, spot, vix):
+    """Preserve the inputs available at decision time, including skipped scans."""
+    record = {
+        "through": through.isoformat(),
+        "spot": recorded_quote(spot),
+        "india_vix": recorded_quote(vix),
+        "chain": chain_record(sample, contracts),
+        "spot_minutes": [serialize_bar(b) for b in bars if b.start + MINUTE <= through],
+        "position_before": position,
+    }
+    if position and position.get("strategy") == 147:
+        seen = timestamp(position["monitored_through"])
+        record["position_closes"] = [
+            {"at": (b.start + MINUTE).isoformat(), "close": b.close, "volume": b.volume}
+            for b in option_bars if seen < b.start + MINUTE <= through
+        ]
+    return record
 
 
 def entry_scan(
@@ -1695,6 +2047,7 @@ def entry_scan(
     now = clock()
     result = {
         "expected_through": through.isoformat(),
+        "entry_checked_at": now.isoformat(),
         "position_action": management,
         "selected_expiry": expiry,
         "setup_checks": [],
@@ -1760,7 +2113,7 @@ def entry_scan(
     if any(len(changes.get(k, {})) != 2 for k in window):
         return skip("NO_COMPARABLE_CHAIN")
     for k in window:
-        for leg in selection.LEGS:
+        for leg in LEGS:
             key = f"{k:.1f}:{leg}"
             if sample["legs"][key][1] <= 0 or not all(
                 s.get("premiums", {}).get(key) for s in (previous, sample)
@@ -1772,7 +2125,7 @@ def entry_scan(
     result["oi_update"] = {
         "source": source,
         "window": rows,
-        "writing": selection.writing(rows),
+        "writing": writing(rows),
         "minimum": minimum,
         "baseline_at": previous["received_at"],
     }
@@ -1808,7 +2161,7 @@ def entry_scan(
             ev["decision"] = "FRESH_STRUCTURE_REQUIRED"
             continue
         ev.update(
-            selection.screen_setup(
+            screen_setup(
                 signal, context, closed[-1], spot, expiry_day, rows, minimum, references, step
             )
         )
@@ -1846,8 +2199,14 @@ def entry_scan(
         quotes = get_quotes(keys + [INDEX]) if keys else {}
     except FEED_ERRORS as exc:
         result["decision_error"] = str(exc)
+        result["quote_check"] = {"missing": [INDEX, *keys]}
         return skip("QUOTE_UNAVAILABLE")
     now = clock()
+    if keys:
+        result["quote_check"] = {
+            "at": now.isoformat(),
+            "quotes": {key: recorded_quote(quotes.get(key)) for key in [INDEX, *keys]},
+        }
     fresh = quote_value(quotes.get(INDEX), "last_price", through, now)
     if now >= min(cutoff, through + THREE) or (
         keys
@@ -1855,8 +2214,8 @@ def entry_scan(
             not fresh
             or fresh[1] < live[1]
             or option_window(grid, fresh[0]) != window
-            or selection.price_check(signal, context, closed[-1], fresh[0], expiry_day)
-            or selection.levels(side, fresh[0], context, rows, references, step)[:2] != ev["objectives"]
+            or price_check(signal, context, closed[-1], fresh[0], expiry_day)
+            or levels(side, fresh[0], context, rows, references, step)[:2] != ev["objectives"]
             or any(
                 min(spot, fresh[0]) <= price <= max(spot, fresh[0]) and price != spot
                 for price, _ in references
@@ -1906,10 +2265,10 @@ def entry_scan(
             fee=fee,
         )
         r.update(risk_inputs=inputs, quote_at=bid[1].isoformat(), spot_at=fresh[1].isoformat())
-        error = selection.risk(r, **inputs)
+        error = risk(r, **inputs)
         if error:
             r["failures"].append(error)
-    best = selection.rank(checks)
+    best = rank(checks)
     if not best:
         ev["decision"] = (
             "INCOMPLETE_ENTRY_FEED"
@@ -2107,6 +2466,8 @@ def _run_market(
                 sample = future.result()
             except FEED_ERRORS as exc:
                 errors["upstox_oi"] = str(exc)
+        position_before = position.copy() if position else None
+        option_bars = []
         management = {"action": "NONE"}
         if position:
             key = position["instrument_key"]
@@ -2131,6 +2492,11 @@ def _run_market(
                     deadline,
                     opens,
                 )
+        entry_history = {
+            key: copy.deepcopy(state[key])
+            for key in ("last_strategy_exit", "direction_exits", "last_exit_slot", "last_entry_slot")
+            if key in state
+        }
         if position and position.get("strategy") != 147:
             result = {
                 "decision": "POSITION_OPEN" if state["position"] else "POSITION_CLOSED",
@@ -2152,6 +2518,15 @@ def _run_market(
                 clock,
                 management,
             )
+        result["replay"] = scan_record(
+            through, bars, option_bars, position_before, sample, contracts, spot_quote, vix_quote
+        )
+        result["replay"].update(
+            opens=opens.isoformat(),
+            deadline=deadline.isoformat(),
+            opening_map=decision_map,
+            entry_history=entry_history,
+        )
         if sample and snapshot_in_slot(sample, through):
             remember_chain(state, sample)
         if map_future:
@@ -2251,6 +2626,11 @@ def run_market(state, api, preopen, clock=lambda: datetime.now(IST), backup=None
                     if sample["received_at"].startswith(alternate["day"]):
                         remember_chain(alternate, sample)
                 other.update(provider=backup.source, primary_failure=result["decision"])
+                if "replay" in result:
+                    other["primary_attempt"] = {
+                        "replay": result["replay"],
+                        "quote_check": result.get("quote_check"),
+                    }
                 primary, result = alternate, other
     if result["decision"] == "PRIMARY_UNAVAILABLE":
         raise ProviderError("ALL_PROVIDERS_UNAVAILABLE")
@@ -2270,6 +2650,7 @@ def run_market(state, api, preopen, clock=lambda: datetime.now(IST), backup=None
                 standby = oi_sample(backup.chain(expiry, contracts), expiry, clock(), backup.source)
                 if snapshot_in_slot(standby, decision_close(timestamp(primary["session"][0]), at)):
                     remember_chain(primary, standby)
+                    result["standby_chain"] = chain_record(standby, contracts)
         except FEED_ERRORS as exc:
             result.setdefault("errors", {})["standby"] = str(exc)
     state.clear()
@@ -2285,6 +2666,8 @@ def remember_chain(state, sample):
         for row in all_samples
         if (row.get("source", "UPSTOX"), row["received_at"]) != (source, sample["received_at"])
     ]
+    # Full chain fields are persisted once per scan in the audit, outside
+    # the rolling cache copied into memory for each provider.
     all_samples.append({key: value for key, value in sample.items() if key != "quotes"})
 
 
@@ -2699,7 +3082,12 @@ def main(argv=None) -> int:
             record = {"version": VERSION, "mode": mode, "at": now.isoformat(), **result}
             save(path, state)
             append_audit(log, record)
-            print(json.dumps(record, sort_keys=True, allow_nan=False))
+            # Do not duplicate the market snapshots in the Actions console.
+            console = {
+                k: v for k, v in record.items()
+                if k not in {"replay", "primary_attempt", "standby_chain", "quote_check"}
+            }
+            print(json.dumps(console, sort_keys=True, allow_nan=False))
             return int(
                 (
                     args.preopen
