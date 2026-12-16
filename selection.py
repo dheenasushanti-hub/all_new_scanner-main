@@ -4,7 +4,6 @@ from math import isfinite, sqrt
 from statistics import median
 
 MIN_RR = 1.05
-FLOW_PCT = 1.9
 LEGS = ("CE", "PE")
 
 
@@ -13,11 +12,14 @@ def dominance(row):
     return (put - call) / (put + call)
 
 
-def floor(history, expiry_day, vix):
-    """Use only prior comparable snapshots. Avoid a near-zero or extreme floor."""
-    base = median(history) / 2 if history else 0.10
-    stress = (0.025 if expiry_day else 0) + min(0.05, max(0, vix - 18) / 400)
-    return min(0.30, max(0.05, base) + stress)
+def floors(history, rows):
+    """Require typical strength for this strike or the current expiry window.
+
+    The local median caps the requirement when a strike was much farther
+    from ATM earlier in the session. A missing baseline cannot qualify.
+    """
+    local = median(abs(dominance(r)) for r in rows)
+    return {k: min(median(values), local) if values else 1.0 for k, values in history.items()}
 
 
 def writing(rows):
@@ -25,7 +27,7 @@ def writing(rows):
         leg: [
             r["strike"]
             for r in rows
-            if r["change_pct"][leg] >= FLOW_PCT
+            if r["change_pct"][leg] > 0
             and r["indicative_premium_flow"].get(leg, {}).get("inference") == "WRITING_BUILDUP"
         ]
         for leg in LEGS
@@ -42,7 +44,7 @@ def flow(row, side):
     if (
         inferred.get(own, {}).get("inference") == "BUYING_BUILDUP"
         and inferred.get(defense, {}).get("inference") == "WRITING_BUILDUP"
-        and d[defense] >= FLOW_PCT
+        and d[defense] > 0
     ):
         return d[defense] + d[own]
     return d[defense] - d[own]
@@ -59,6 +61,19 @@ def assess_oi(rows, side, minimum):
         k = r["strike"]
         adjacent = [rows[j] for j in {2, i + side, i - side} if 0 <= j < 5]
         supporting = [a["strike"] for a in adjacent if side * dominance(a) > 0 and flow(a, side) > 0]
+        # Neighbours corroborate direction. The purchased strike itself
+        # must still pass both absolute and relative OI requirements.
+        if not supporting and len(adjacent) >= 2:
+            recent = [
+                a["strike"]
+                for a in adjacent
+                if a["strike"] in writers[defense]
+                and a["indicative_premium_flow"].get(own, {}).get("premium_change", 0) > 0
+                and flow(a, side) > 0
+            ]
+            if len(recent) >= 2:
+                supporting = recent
+        threshold = minimum[k] if isinstance(minimum, dict) else minimum
         margin = side * dominance(r)
         gap = r["oi"][defense] - r["oi"][own]
         fresh = flow(r, side)
@@ -68,7 +83,7 @@ def assess_oi(rows, side, minimum):
             failures.append("TWO_SIDED_WRITING")
         if writers[own]:
             failures.append("OPPOSING_WRITING")
-        if gap <= 0 or margin < minimum:
+        if gap <= 0 or margin < threshold:
             failures.append("INSUFFICIENT_OI_DOMINANCE")
         if fresh <= 0:
             failures.append("OI_DOMINANCE_WEAKENING")
@@ -82,7 +97,7 @@ def assess_oi(rows, side, minimum):
                 offset=offset,
                 gap=gap,
                 dominance=margin,
-                minimum=minimum,
+                minimum=threshold,
                 fresh=fresh,
                 neighbours=sorted(supporting),
                 premium_change=change,
@@ -98,19 +113,47 @@ def price_check(signal, context, minute, spot, expiry_day):
         return "UNCONFIRMED_LAST_MINUTE"
     if any(side * (value - signal["level"]) <= 0 for value in (minute.close, spot)):
         return "LEVEL_RECLAIMED"
+    if "confirmation_level" in signal and side * (spot - signal["confirmation_level"]) <= 0:
+        return "REVERSAL_NOT_CONFIRMED"
+    structure = context.get("recent_structure", {})
+    if structure.get("breakout") == side:
+        boundary = structure["high" if side == 1 else "low"]
+        if side * (spot - boundary) <= 0:
+            return "BREAKOUT_RECLAIMED"
     if side * (spot - signal["invalidation"]) <= 0:
         return "STRUCTURE_INVALID"
-    width = context["high"] - context["low"]
-    if width <= 0:
+    if context["high"] <= context["low"]:
         return "FLAT_BAR"
-    progress = side * (context["close"] - context["open"]) / width
-    if signal["kind"] == "CONTINUATION" and progress < (0.65 if expiry_day else 0.55):
-        return "WEAK_BREAKOUT"
-    if signal["kind"] != "CONTINUATION" and progress <= 0:
-        return "REJECTION_NOT_HELD"
-    if side * (spot - minute.close) > 0.5 * width:
-        return "LATE_EXTENSION"
+    if side * (context["close"] - context["open"]) <= 0:
+        return "DIRECTION_NOT_CONFIRMED"
+    previous = context.get("previous_close")
+    if previous is not None and side * (context["close"] - previous) <= 0:
+        return "NO_CLOSE_FOLLOW_THROUGH"
     return None
+
+
+def weakening_wall(row, side):
+    """Only demote an OI-only barrier with two corroborated changes in positioning."""
+    own, defense = LEGS if side == 1 else LEGS[::-1]
+    # A relative shift can coexist with a growing absolute wall. Compare
+    # the actual OI gap as well, using the chain before this scan.
+    prior = row.get("prior_oi", {})
+    if not prior.get(own) or not prior.get(defense):
+        return False
+    if row["oi"][own] - row["oi"][defense] >= prior[own] - prior[defense]:
+        return False
+    for deltas, movement in (
+        (row["change_pct"], row["indicative_premium_flow"]),
+        (row.get("prior_change_pct", {}), row.get("prior_flow", {})),
+    ):
+        if (
+            movement.get(defense, {}).get("inference") != "WRITING_BUILDUP"
+            or movement.get(own, {}).get("premium_change", 0) <= 0
+            or deltas.get(defense, 0) <= 0
+            or deltas.get(defense, 0) <= deltas.get(own, 0)
+        ):
+            return False
+    return True
 
 
 def levels(side, spot, context, rows, reference, step):
@@ -118,7 +161,7 @@ def levels(side, spot, context, rows, reference, step):
     role = "RESISTANCE" if side == 1 else "SUPPORT"
     pool = {p: name for p, name in reference}
     for row in rows:
-        if side * dominance(row) < 0:
+        if side * dominance(row) < 0 and not weakening_wall(row, side):
             pool[row["strike"]] = "LIVE_OI"
     for test in context.get("defended_intraday", []):
         if test["role"] == role:
@@ -140,7 +183,16 @@ def screen_setup(signal, context, minute, spot, expiry_day, rows, minimum, refer
     checks = assess_oi(rows, side, minimum)
     reason = price_check(signal, context, minute, spot, expiry_day)
     if reason is None:
-        if len(goals) < 2:
+        # For opening reversals the signal only becomes actionable beyond
+        # the confirmation extreme. Never roll past the first target after that.
+        anchor = context["close"]
+        if side * (signal.get("confirmation_level", anchor) - anchor) > 0:
+            anchor = signal["confirmation_level"]
+        original = levels(side, anchor, context, rows, references, step)
+        if original and side * (spot - original[0][0]) >= 0:
+            goals = original[:2]
+            reason = "FIRST_OBJECTIVE_ALREADY_REACHED"
+        elif len(goals) < 2:
             reason = "TWO_OBJECTIVES_REQUIRED"
         elif side * (goals[0][0] - spot) < 12 * MIN_RR:
             reason = "OBSTACLE_INSIDE_MINIMUM_REWARD"

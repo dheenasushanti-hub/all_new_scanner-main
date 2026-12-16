@@ -28,7 +28,7 @@ from urllib.request import Request, urlopen
 
 import selection
 
-VERSION = "147.0.0"
+VERSION = "147.1.0"
 # Releases share this on-disk schema so positions and queued alerts survive upgrades.
 STATE_VERSION = "145.0.0"
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -687,6 +687,102 @@ def wick_retest(bars: list[Candle], level: float, role: int, zone_width: float):
     return None
 
 
+def directional_context(threes, through, context, signals):
+    """Qualify level tests against recent structure and detect independent range breaks."""
+    if (
+        not threes
+        or threes[-1].start + THREE != through
+        or context.get("through") != through.isoformat()
+        or "close" not in context
+    ):
+        return []
+    bar = threes[-1]
+    prev = threes[-4:-1]
+    if not prev:
+        context["regime"] = "OPENING"
+        return signals
+    if any(b.start + THREE != n.start for b, n in zip(prev, [*prev[1:], bar])):
+        context["regime"] = "DATA_GAP"
+        return []
+    # Three bars are the shortest window with two consecutive close-to-close
+    # moves. Overlapping highs and lows alone do not establish a trend.
+    high = max(b.high for b in prev)
+    low = min(b.low for b in prev)
+    changes = [b.close - a.close for a, b in zip(prev, prev[1:])]
+    bias = 0
+    if len(changes) == 2:
+        if min(changes) > 0:
+            bias = 1
+        elif max(changes) < 0:
+            bias = -1
+    breakout = 1 if bar.close > high else -1 if bar.close < low else 0
+    context["recent_structure"] = dict(
+        high=high, low=low, close_changes=changes, bias=bias, breakout=breakout
+    )
+    # Require a break of the most recent opposing bar on reversals. An
+    # established balance needs a close outside the whole range.
+    balanced = len(prev) == 3 and not bias
+    if balanced and not breakout:
+        context["regime"] = "SIDEWAYS"
+        return []
+    allowed = []
+    for signal in signals:
+        side = signal["side"]
+        if breakout and side != breakout:
+            continue
+        if signal["kind"] in REVERSAL_KINDS:
+            if side == bias:
+                continue
+            trigger = prev[-1].high if side > 0 else prev[-1].low
+            if side * (bar.close - trigger) <= 0:
+                # Early opening reversals can confirm at the live quote after
+                # a completed close through the prior candle body.
+                body = (
+                    max(prev[-1].open, prev[-1].close)
+                    if side > 0
+                    else min(prev[-1].open, prev[-1].close)
+                )
+                if len(prev) == 3 or side * (bar.close - body) <= 0:
+                    continue
+            signal = dict(signal, confirmation_level=trigger)
+        elif bias == -side and not breakout:
+            continue
+        allowed.append(signal)
+    if breakout and len(prev) >= 3:
+        # A break against an established trend needs a rejection or a
+        # subsequent continuation. Never relabel the first bounce.
+        if bias == -breakout:
+            allowed = [s for s in allowed if s["kind"] in REVERSAL_KINDS]
+        elif not any(s["side"] == breakout for s in allowed):
+            edge = high if breakout > 0 else low
+            allowed.append(
+                dict(
+                    id=f"{through.isoformat()}:{breakout}",
+                    at=through.isoformat(),
+                    side=breakout,
+                    scenario="CONTINUOUS_BULLISH" if breakout > 0 else "CONTINUOUS_BEARISH",
+                    kind="CONTINUATION",
+                    level=edge,
+                    level_label="RECENT_RANGE_BREAK",
+                    invalidation=bar.low if breakout > 0 else bar.high,
+                    structure_at=bar.start.isoformat(),
+                    close=bar.close,
+                    first_test=None,
+                    retest_extreme=bar.low if breakout > 0 else bar.high,
+                )
+            )
+    context["regime"] = (
+        allowed[0]["scenario"]
+        if allowed
+        else "BULLISH"
+        if bias > 0
+        else "BEARISH"
+        if bias < 0
+        else "UNCONFIRMED"
+    )
+    return allowed
+
+
 def price_event(
     bars: list[Candle], opens: datetime, through: datetime, mapping: dict | None
 ) -> tuple[dict, dict | None]:
@@ -701,7 +797,7 @@ def price_event(
     defended = {}
     flipped = set()
     previous = before_previous = None
-    context, signal = {"state": "COLLECTING_OPENING_BASELINE"}, None
+    context = {"state": "COLLECTING_OPENING_BASELINE"}
     bias = 0
     for bar in threes:
         at = bar.start + THREE
@@ -712,7 +808,7 @@ def price_event(
             intraday.clear()
             before_previous = None
             bias, previous = 0, bar
-            context, signal = {"state": "DATA_GAP", "through": at.isoformat()}, None
+            context = {"state": "DATA_GAP", "through": at.isoformat()}
             continue
         prior = (mapping or {}).get("prior")
         previous_close = previous.close if previous else prior[4] if prior else None
@@ -846,10 +942,16 @@ def price_event(
                 })
         context["price_candidates"] = signals
         context["defended_intraday"] = list(defended.values())
-        signal = signals[0] if signals else None
         before_previous = previous
         previous = bar
-    return context, signal if signal and timestamp(signal["at"]) == through else None
+    raw = context.get("price_candidates", [])
+    candidates = directional_context(threes, through, context, raw)
+    context["price_candidates"] = candidates
+    if context.get("regime") == "SIDEWAYS":
+        context.update(state="SIDEWAYS", trend_side=0)
+    context["level_events_seen"] = len(raw)
+    context["conflicting_level_events"] = len({s["side"] for s in candidates}) > 1
+    return context, candidates[0] if candidates else None
 
 
 def side_key(move: tuple, close: float) -> float:
@@ -1077,7 +1179,6 @@ def update_prices(
 TARGET_RADIUS = 10.0
 ENTRY_RR = 1.05
 INITIAL_SPOT_RISK = 25.0
-OI_THRESHOLD = 1.9
 RUNNER_PREMIUM_RISK = 12.0
 
 
@@ -1547,21 +1648,33 @@ def manage_closes(state, bars, option_bars, through, now, deadline):
     )
 
 
-def oi_floor(samples, window, through, source, expiry, vix):
-    history = []
-    expiry_day = expiry == through.date().isoformat()
-    for s in samples[-20:]:
-        if (
-            s["expiry"] != expiry
-            or s.get("source", "UPSTOX") != source
-            or timestamp(s["received_at"]) >= through
-        ):
+def oi_floors(samples, rows, through, source, expiry):
+    """Use this session and the same expiry, provider and strike. No later observations."""
+    history = {r["strike"]: [] for r in rows}
+    for sample in samples:
+        if sample["expiry"] != expiry or sample.get("source", "UPSTOX") != source:
             continue
-        for k in window:
-            c, p = (s["legs"].get(f"{k:.1f}:{leg}", [None, 0])[1] for leg in selection.LEGS)
+        at = timestamp(sample["received_at"])
+        if at.date() != through.date() or at >= through:
+            continue
+        for k, values in history.items():
+            c, p = (sample["legs"].get(f"{k:.1f}:{leg}", [None, 0])[1] for leg in selection.LEGS)
             if min(c, p) > 0:
-                history.append(abs(c - p) / (c + p))
-    return selection.floor(history, expiry_day, vix)
+                values.append(abs(c - p) / (c + p))
+    return selection.floors(history, rows)
+
+
+def window_evidence(samples, through, expiry, sample, previous, window, changes):
+    source = sample["source"]
+    older = chain_at(samples, through - 2 * THREE, expiry, source)
+    earlier = compare_chain(previous, older, window)
+    rows = [strike_oi_evidence(k, sample, previous, changes, earlier) for k in window]
+    if older:
+        for row in rows:
+            prior = strike_oi_evidence(row["strike"], previous, older, earlier, {})
+            row["prior_flow"] = prior["indicative_premium_flow"]
+            row["prior_oi"] = prior["oi"]
+    return rows
 
 
 def entry_scan(
@@ -1653,9 +1766,9 @@ def entry_scan(
                 s.get("premiums", {}).get(key) for s in (previous, sample)
             ):
                 return skip("INCOMPLETE_PREMIUM_OR_OI")
-    rows = [strike_oi_evidence(k, sample, previous, changes, {}) for k in window]
+    rows = window_evidence(state["samples"], through, expiry, sample, previous, window, changes)
     expiry_day = expiry == now.date().isoformat()
-    minimum = oi_floor(state["samples"], window, through, source, expiry, vix[0])
+    minimum = oi_floors(state["samples"], rows, through, source, expiry)
     result["oi_update"] = {
         "source": source,
         "window": rows,
@@ -1666,10 +1779,16 @@ def entry_scan(
     closed = [b for b in bars if b.start < through]
     context, _ = price_event(closed, opens, through, mapping)
     result["market"] = context
-    if context.get("through") != through.isoformat() or context.get("conflicting_level_events"):
+    if (
+        context.get("through") != through.isoformat()
+        or context.get("conflicting_level_events")
+        or context.get("regime") == "DATA_GAP"
+    ):
         return skip("CONFLICT_OR_DATA_GAP")
     signals = context.get("price_candidates", [])
     if not signals:
+        if context.get("regime") == "SIDEWAYS":
+            return skip("SIDEWAYS_INSIDE_RANGE")
         return skip("WATCHING_LEVELS")
     references = [(level.price, level.label) for level in market_levels(mapping)]
     references.append((mapping["prior"][4], "PRIOR_CLOSE"))
@@ -1736,7 +1855,6 @@ def entry_scan(
             not fresh
             or fresh[1] < live[1]
             or option_window(grid, fresh[0]) != window
-            or abs(fresh[0] - spot) > step * 0.1
             or selection.price_check(signal, context, closed[-1], fresh[0], expiry_day)
             or selection.levels(side, fresh[0], context, rows, references, step)[:2] != ev["objectives"]
             or any(
@@ -1771,20 +1889,24 @@ def entry_scan(
         ):
             r["failures"].append("PREMIUM_REVERSED")
             continue
-        error = selection.risk(
-            r,
-            side,
-            fresh[0],
-            goals,
-            vix[0],
-            (deadline - now) / MINUTE,
-            expiry_day,
-            bid[0],
-            ask[0],
-            sample["quotes"][r["name"]],
-            listed[key]["lot_size"],
-            fee,
+        # Retain the inputs that determined acceptance or rejection, so a
+        # recorded risk decision can be reproduced without a live data call.
+        quote = sample["quotes"][r["name"]]
+        inputs = dict(
+            side=side,
+            spot=fresh[0],
+            targets=goals,
+            vix=vix[0],
+            minutes=(deadline - now) / MINUTE,
+            expiry_day=expiry_day,
+            bid=bid[0],
+            ask=ask[0],
+            greeks={field: quote.get(field) for field in ("iv", "delta", "gamma", "theta", "volume")},
+            lot=listed[key]["lot_size"],
+            fee=fee,
         )
+        r.update(risk_inputs=inputs, quote_at=bid[1].isoformat(), spot_at=fresh[1].isoformat())
+        error = selection.risk(r, **inputs)
         if error:
             r["failures"].append(error)
     best = selection.rank(checks)

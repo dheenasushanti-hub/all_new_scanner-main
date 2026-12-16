@@ -11,8 +11,8 @@ import selection
 
 REVISIONS = dict(
     zip(
-        (4, 7, 8, 9, 10, 11, 14, 15),
-        "3c87c37f83 cf3a4b5144 3b930773f8 64f9404db4 33facd6e2a e705207bed ca48c16c86 d76fe02231".split(),
+        (4, 7, 8, 9, 10, 11, 14, 15, 16),
+        "3c87c37f83 cf3a4b5144 3b930773f8 64f9404db4 33facd6e2a e705207bed ca48c16c86 d76fe02231 f3c3779e3e".split(),
     )
 )
 
@@ -26,21 +26,40 @@ def historical_prices(record, revision, rows, minimum):
     data = json.loads(git("show", revision + ":state/market_state_v145_live.json"))
     start = m.timestamp(record["at"])
     through = m.timestamp(record["expected_through"])
-    if not any(sample["received_at"] == record["chain_received_at"] for sample in data["samples"]):
+    # Verify that the archived session summary and the actual dispatch
+    # agree on both current and prior OI, premium changes and strike floors.
+    expiry = record["selected_expiry"]
+    source = record["oi_update"]["source"]
+    window = [r["strike"] for r in rows]
+    samples = data["samples"]
+    sample = next(
+        (
+            x
+            for x in samples
+            if x["received_at"] == record["chain_received_at"] and x.get("source", "UPSTOX") == source
+        ),
+        None,
+    )
+    previous = [x for x in samples if m.timestamp(x["received_at"]) < through]
+    base = m.chain_at(previous, through - m.THREE, expiry, source)
+    if not sample or not base or not m.snapshot_in_slot(sample, through):
         return ["UNMATCHED_HISTORY"]
+    changes = m.compare_chain(sample, base, window)
+    assert rows == m.window_evidence(previous, through, expiry, sample, base, window, changes)
+    assert minimum == m.oi_floors(previous, rows, through, source, expiry)
     candles = m.parse_candles(data["minutes"], start)
     bars = [b for b in candles if b.start < through]
     if not bars or bars[-1].start + m.MINUTE != through or not data["map"]:
         return ["MISSING_BARS_OR_MAP"]
     market, _ = m.price_event(bars, m.day_time(start, 9, 15), through, data["map"])
-    if market.get("conflicting_level_events"):
+    if market.get("conflicting_level_events") or market.get("regime") == "DATA_GAP":
         return ["CONFLICT_OR_DATA_GAP"]
+    if market.get("regime") == "SIDEWAYS":
+        return ["SIDEWAYS_INSIDE_RANGE"]
     outcomes = []
     spot = record["spot"]
     for signal in market.get("price_candidates", []):
         side = signal["side"]
-        if side != (record.get("selected_position") or record["price_event"])["side"]:
-            continue
         ref = [(l.price, l.label) for l in m.market_levels(data["map"])]
         ref.append((data["map"]["prior"][4], "PRIOR_CLOSE"))
         result = selection.screen_setup(
@@ -55,7 +74,14 @@ def historical_prices(record, revision, rows, minimum):
             data["map"]["strike_step"],
         )
         reason = result["decision"]
-        outcomes.append("NEEDS_QUOTES_AND_GREEKS" if reason == "AWAITING_QUOTES" else reason)
+        if reason == "AWAITING_QUOTES":
+            for check in result["strike_checks"]:
+                if not check["failures"]:
+                    outcomes.append(
+                        f"NEEDS_QUOTES_AND_GREEKS {check['strike']:g} {'CE' if side == 1 else 'PE'}"
+                    )
+        else:
+            outcomes.append(reason)
     return sorted(set(outcomes)) or ["NO_PRICE_SETUP"]
 
 
@@ -71,7 +97,7 @@ def screen(day, rev):
     ]
     by_record = {}
     for audit in audits:
-        if "v146_" not in audit:
+        if "v146_" not in audit and "v147_" not in audit:
             continue
         revisions = git("log", "--reverse", "--format=%H", rev, "--", audit).decode().splitlines()
         logged = [json.loads(line) for line in git("show", rev + ":" + audit).splitlines()]
@@ -109,8 +135,7 @@ def screen(day, rev):
                 rows = [m.strike_oi_evidence(k, sample, old, changes, {}) for k in window]
                 if any(min(row["oi"].values()) <= 0 for row in rows):
                     continue
-                # India VIX is absent in these recordings. Check invariants
-                # across both limits of the allowed floor without inventing VIX.
+                # Exercise the original regression thresholds as stress inputs only.
                 for side in (1, -1):
                     for minimum in (0.05, 0.30):
                         checks = selection.assess_oi(rows, side, minimum)
@@ -162,34 +187,50 @@ def screen(day, rev):
             ts = record["expected_through"]
             side = (record.get("selected_position") or record.get("price_event") or {}).get("side")
             previous = [s for s in state["samples"] if s["received_at"] < ts]
-            minimum = m.oi_floor(
-                previous,
-                [r["strike"] for r in rows],
-                m.timestamp(ts),
-                oi["source"],
-                record["selected_expiry"],
-                vix,
+            expiry = record["selected_expiry"]
+            through = m.timestamp(ts)
+            window = [r["strike"] for r in rows]
+            sample = next(
+                (
+                    x
+                    for x in state["samples"]
+                    if x["received_at"] == record["chain_received_at"]
+                    and x.get("source", "UPSTOX") == oi["source"]
+                ),
+                None,
             )
-            if not side:
+            base = m.chain_at(previous, through - m.THREE, expiry, oi["source"])
+            changes = m.compare_chain(sample, base, window)
+            if not sample or not base or any(len(changes.get(k, {})) != 2 for k in window):
+                stats["unmatched_chains"] += 1
                 continue
-            checks = selection.assess_oi(rows, side, minimum)
-            passed = [r["strike"] for r in checks if not r["failures"]]
-            stats["directional_windows"] += 1
-            stats["oi_pass"] += bool(passed)
-            if record["decision"] == "ENTRY" or (day == 15 and ts[11:16] == "09:24"):
-                stats["original_entries"] += record["decision"] == "ENTRY"
-                stats["entries_any_oi_pass"] += record["decision"] == "ENTRY" and bool(passed)
-                ref = by_record.get(record["at"])
-                reasons = historical_prices(record, ref, rows, minimum) if ref else ["UNMATCHED_HISTORY"]
+            rows = m.window_evidence(previous, through, expiry, sample, base, window, changes)
+            minimum = m.oi_floors(previous, rows, through, oi["source"], expiry)
+            if side:
+                checks = selection.assess_oi(rows, side, minimum)
+                passed = [r["strike"] for r in checks if not r["failures"]]
+                stats["directional_windows"] += 1
+                stats["oi_pass"] += bool(passed)
+            ref = by_record.get(record["at"])
+            if (
+                not ref
+                or not record.get("spot")
+                or m.timestamp(record["at"]) >= m.day_time(through, 15, 0)
+            ):
+                continue
+            reasons = historical_prices(record, ref, rows, minimum)
+            if reasons in (["UNMATCHED_HISTORY"], ["MISSING_BARS_OR_MAP"]):
+                stats["missing_history"] += 1
+                continue
+            stats["screened"] += 1
+            candidate = any(reason.startswith("NEEDS_QUOTES") for reason in reasons)
+            stats["quote_stage"] += candidate
+            if record["decision"] == "ENTRY":
+                stats["original_entries"] += 1
+                stats["original_entries_at_quote_stage"] += candidate
+            if candidate or record["decision"] == "ENTRY":
                 examples.append(
-                    dict(
-                        slot=ts[11:16],
-                        decision=record["decision"],
-                        side=side,
-                        oi_pass=passed,
-                        price_and_oi=reasons,
-                        commit=ref,
-                    )
+                    dict(slot=ts[11:16], decision=record["decision"], price_and_oi=reasons, commit=ref)
                 )
     return dict(date=date, revision=rev, audit_rows=len(records), counts=stats, examples=examples)
 

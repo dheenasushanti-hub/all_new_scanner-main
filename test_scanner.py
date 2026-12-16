@@ -107,21 +107,56 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(r["decision"], "ENTRY", r)
         return self.state["position"]
 
-    def test_last_quote_cannot_chase_extension(self):
-        # The completed bar closes at 26005 with a 32-point range.
-        self.api.spot = 26020
+    def refresh_spot(self, value):
         original = self.api.quotes
 
         def refresh(keys):
             data = original(keys)
             if m.INDIA_VIX not in keys:
-                data[m.INDEX]["last_price"] = 26022
+                data[m.INDEX]["last_price"] = value
             return data
 
         self.api.quotes = refresh
+
+    def test_extension_with_room_and_same_atm(self):
+        # More than half the 32-point candle beyond 26005 and more than
+        # five points of drift. The structure, window and net RR still hold.
+        self.refresh_spot(26022)
+        p = self.enter()
+        self.assertEqual(p["entry_spot"], 26022)
+        self.assertGreaterEqual(p["reward_risk"], s.MIN_RR)
+
+    def test_last_quote_cannot_change_atm_or_roll_targets(self):
+        self.refresh_spot(26051)
         self.assertEqual(self.run_at(3)["decision"], "ENTRY_MOVED_OR_EXPIRED")
         self.assertIsNone(self.state["position"])
         self.assertFalse(self.state["outbox"])
+
+    def test_last_quote_inside_same_window_reprices_risk(self):
+        self.state["map"]["levels"][1]["price"] = 26035
+        self.refresh_spot(26020)
+        scan = self.run_at(3)
+        self.assertEqual(scan["decision"], "NO_ELIGIBLE_STRIKE")
+        for r in scan["setup_checks"][0]["strike_checks"]:
+            self.assertIn("NET_RR_OR_T2_DECAY", r["failures"])
+        self.assertIsNone(self.state["position"])
+
+    def test_first_quote_already_past_nearest_objective(self):
+        self.state["map"]["levels"].append(dict(price=26015, role="RESISTANCE", label="NEAR"))
+        self.api.spot = 26018
+        self.assertEqual(self.run_at(3)["decision"], "FIRST_OBJECTIVE_ALREADY_REACHED")
+        self.assertFalse(self.state["outbox"])
+
+    def test_risk_decisions_reproducible_from_audit(self):
+        import json
+
+        scan = json.loads(json.dumps(self.run_at(3), allow_nan=False))
+        self.assertEqual(scan["decision"], "ENTRY")
+        for check in scan["setup_checks"][0]["strike_checks"]:
+            replayed = dict(premium_change=check["premium_change"])
+            self.assertIsNone(s.risk(replayed, **check["risk_inputs"]))
+            for key in ("trail", "rr", "reward", "reward_t2"):
+                self.assertEqual(replayed[key], check[key])
 
     def test_integration(self):
         p = self.enter()
@@ -466,6 +501,67 @@ class Logic(unittest.TestCase):
         rows[3]["change_pct"]["CE"] = 5
         rows[3]["indicative_premium_flow"]["CE"]["inference"] = "WRITING_BUILDUP"
         self.assertTrue(all("TWO_SIDED_WRITING" in r["failures"] for r in s.assess_oi(rows, 1, 0.1)))
+
+    def test_small_writing_cannot_evade_veto(self):
+        for side in (-1, 1):
+            own, defense = s.LEGS[::side]
+            rows = self.rows(side)
+            rows[2]["change_pct"][own] = 0.01
+            rows[2]["indicative_premium_flow"][own] = dict(
+                inference="WRITING_BUILDUP", premium_change=-1
+            )
+            for r in s.assess_oi(rows, side, 0.1):
+                self.assertIn("OPPOSING_WRITING", r["failures"])
+                self.assertIn("TWO_SIDED_WRITING", r["failures"])
+            for row in rows:
+                del row["indicative_premium_flow"][defense]
+            for r in s.assess_oi(rows, side, 0.1):
+                self.assertIn("OPPOSING_WRITING", r["failures"])
+                self.assertNotIn("TWO_SIDED_WRITING", r["failures"])
+
+    def test_relative_floor_scope_and_no_lookahead(self):
+        rows = self.rows(1)
+
+        def sample(at, ce, source="UPSTOX", expiry=EXP):
+            return dict(
+                received_at=at.isoformat(),
+                source=source,
+                expiry=expiry,
+                legs={
+                    "0.0:CE": ["c", ce],
+                    "0.0:PE": ["p", 100],
+                    "1.0:CE": ["c1", 1],
+                    "1.0:PE": ["p1", 99],
+                },
+            )
+
+        samples = [
+            sample(OPEN, 80),
+            sample(OPEN + m.THREE, 1),
+            sample(OPEN, 1, source="NSE"),
+            sample(OPEN, 1, expiry="2026-12-22"),
+            sample(OPEN - m.timedelta(days=1), 1),
+        ]
+        floors = m.oi_floors(samples, rows, OPEN + m.THREE, "UPSTOX", EXP)
+        self.assertAlmostEqual(floors[0], 20 / 180)
+        self.assertAlmostEqual(floors[1], 1 / 3)
+        self.assertEqual(floors[2], 1.0)
+
+    def test_neighbour_flow_alone_never_qualifies_a_strike(self):
+        for side in (-1, 1):
+            own, other = s.LEGS[::side]
+            rows = self.rows(side)
+            for row in rows:
+                row["oi"] = {own: 200, other: 100}
+            for check in s.assess_oi(rows, side, 0.1):
+                self.assertIn("INSUFFICIENT_OI_DOMINANCE", check["failures"])
+            rows[2 - 2 * side]["oi"] = {own: 100, other: 200}
+            second = s.assess_oi(rows, side, 0.1)[1]
+            self.assertFalse(second["failures"])
+            self.assertEqual(len(second["neighbours"]), 2)
+            rows[2]["indicative_premium_flow"][own]["premium_change"] = -1
+            second = s.assess_oi(rows, side, 0.1)[1]
+            self.assertIn("NO_NEIGHBOUR_CONFIRMATION", second["failures"])
 
     def test_rank(self):
         a = dict(
