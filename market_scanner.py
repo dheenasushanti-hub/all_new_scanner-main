@@ -28,7 +28,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
-VERSION = "147.2.0"
+VERSION = "147.4.0"
 # Releases share this on-disk schema so positions and queued alerts survive upgrades.
 STATE_VERSION = "145.0.0"
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -473,7 +473,7 @@ def opening_band(grid: list[float], close: float) -> list[float]:
 def nearby_oi_pivots(grid, close, closing):
     """Keep nearby paired concentrations on either side of the prior close."""
     pivots = []
-    for strike in option_window(grid, close):
+    for strike in option_window(grid, close, wing=2):
         call, put = closing.get((strike, "CE")), closing.get((strike, "PE"))
         if call is None or put is None or call == put:
             continue
@@ -724,14 +724,14 @@ def directional_context(threes, through, context, signals):
     context["recent_structure"] = dict(
         high=high, low=low, close_changes=changes, bias=bias, breakout=breakout
     )
-    # Require a break of the most recent opposing bar on reversals. An
-    # established balance needs a close outside the whole range.
+    # Require a break of the most recent opposing bar on reversals. A
+    # continuation in balance needs a close outside the whole range.
     balanced = len(prev) == 3 and not bias
-    if balanced and not breakout:
-        context["regime"] = "SIDEWAYS"
-        return []
+    inside_balance = balanced and not breakout
     allowed = []
     for signal in signals:
+        if inside_balance and signal["kind"] not in REVERSAL_KINDS:
+            continue
         side = signal["side"]
         if breakout and side != breakout:
             continue
@@ -776,6 +776,9 @@ def directional_context(threes, through, context, signals):
                     retest_extreme=bar.low if breakout > 0 else bar.high,
                 )
             )
+    if inside_balance and not allowed:
+        context["regime"] = "SIDEWAYS"
+        return []
     context["regime"] = (
         allowed[0]["scenario"]
         if allowed
@@ -964,11 +967,16 @@ def side_key(move: tuple, close: float) -> float:
     return -abs(level.price - close) if kind == "DOUBLE_REJECTION" else side * level.price
 
 
-def option_window(grid: list[float], spot: float) -> list[float]:
+OI_WING = 3
+OI_WINDOW_SIZE = 2 * OI_WING + 1
+
+
+def option_window(grid: list[float], spot: float, *, wing: int = OI_WING) -> list[float]:
+    """Listed strikes around the nearest ATM. Preserve the existing tie break."""
     if not grid or not grid[0] <= spot <= grid[-1]:
         return []
     atm = atm_index(grid, spot)
-    return grid[max(0, atm - 2):atm + 3]
+    return grid[max(0, atm - wing) : atm + wing + 1]
 
 
 def oi_sample(chain: list[dict], expiry: str, now: datetime, source="UPSTOX") -> dict:
@@ -1230,14 +1238,27 @@ def strike_oi_evidence(strike, current, previous, changes, earlier):
         if now_price is None or old_price is None or change is None:
             continue
         price_change = now_price - old_price
-        if change > 0:
-            flow = "BUYING_BUILDUP" if price_change > 0 else "WRITING_BUILDUP" if price_change < 0 else None
-        elif change < 0:
-            flow = "WRITING_UNWIND" if price_change > 0 else "BUYING_UNWIND" if price_change < 0 else None
+        if change > 0 and price_change:
+            flow = "BUYING_BUILDUP" if price_change > 0 else "WRITING_BUILDUP"
+        elif change < 0 and price_change:
+            flow = "WRITING_UNWIND" if price_change > 0 else "BUYING_UNWIND"
         else:
             flow = None
-        if flow:
-            premium_flow[leg] = {"inference": flow, "premium_change": price_change}
+        direction = "RISING" if price_change > 0 else "FALLING" if price_change < 0 else "UNCHANGED"
+        quote = current.get("quotes", {}).get(key, {})
+        bid, ask = quote.get("bid"), quote.get("ask")
+        within_spread = (
+            0 < bid <= ask and bid <= old_price <= ask and bid <= now_price <= ask
+            if bid is not None and ask is not None else None
+        )
+        premium_flow[leg] = {
+            "inference": flow,
+            "premium_change": price_change,
+            "previous_premium": old_price,
+            "premium": now_price,
+            "premium_direction": direction,
+            "within_quoted_spread": within_spread,
+        }
     call, put = volumes["CE"], volumes["PE"]
     dominant = None
     if call is not None and put is not None:
@@ -1633,16 +1654,21 @@ def flow(row, side):
     return d[defense] - d[own]
 
 
+def itm_indices(size, side):
+    atm = size // 2
+    return (atm - side, atm - 2 * side)
+
+
 def assess_oi(rows, side, minimum):
     """Rows are sorted low to high with ATM in the middle. Never substitute ATM."""
     own, defense = LEGS if side == 1 else LEGS[::-1]
     writers = writing(rows)
     result = []
-    for offset in (1, 2):
-        i = 2 - offset * side
+    atm = len(rows) // 2
+    for offset, i in enumerate(itm_indices(len(rows), side), start=1):
         r = rows[i]
         k = r["strike"]
-        adjacent = [rows[j] for j in {2, i + side, i - side} if 0 <= j < 5]
+        adjacent = [rows[j] for j in {atm, i - 1, i + 1} if 0 <= j < len(rows)]
         supporting = [a["strike"] for a in adjacent if side * dominance(a) > 0 and flow(a, side) > 0]
         # Neighbours corroborate direction. The purchased strike itself
         # must still pass both absolute and relative OI requirements.
@@ -1718,7 +1744,7 @@ def price_check(signal, context, minute, spot, expiry_day):
 
 
 def weakening_wall(row, side):
-    """Only demote an OI-only barrier with two corroborated changes in positioning."""
+    """Report barrier pressure only when two OI comparisons corroborate it."""
     own, defense = LEGS if side == 1 else LEGS[::-1]
     # A relative shift can coexist with a growing absolute wall. Compare
     # the actual OI gap as well, using the chain before this scan.
@@ -1746,8 +1772,10 @@ def levels(side, spot, context, rows, reference, step):
     role = "RESISTANCE" if side == 1 else "SUPPORT"
     pool = {p: name for p, name in reference}
     for row in rows:
-        if side * dominance(row) < 0 and not weakening_wall(row, side):
-            pool[row["strike"]] = "LIVE_OI"
+        if side * dominance(row) < 0:
+            # Weakening open interest is evidence of pressure on a level.
+            # A spot confirmation, below, controls when it clears the route.
+            pool.setdefault(row["strike"], "LIVE_OI")
     for test in context.get("defended_intraday", []):
         if test["role"] == role:
             pool[test["level"]] = "DEFENDED_INTRADAY"
@@ -2057,12 +2085,16 @@ def comparison_quotes(api, contracts, spot, through, expires, clock):
     if not index:
         return None
     window = option_window(grid_for(contracts), index[0])
-    if len(window) != 5:
+    if len(window) != OI_WINDOW_SIZE:
         return None
+    strikes_by_leg = {
+        leg: {window[i] for i in itm_indices(len(window), side)}
+        for leg, side in (("CE", 1), ("PE", -1))
+    }
     keys = [
         c["instrument_key"]
         for c in contracts
-        if c["strike_price"] in (window[0:2] if c["instrument_type"] == "CE" else window[3:5])
+        if c["strike_price"] in strikes_by_leg.get(c["instrument_type"], ())
     ]
     if not keys:
         return None
@@ -2169,7 +2201,7 @@ def entry_scan(
     grid = grid_for(contracts)
     window = option_window(grid, spot)
     step = mapping["strike_step"]
-    if len(window) != 5 or any(b - a != step for a, b in zip(window, window[1:])):
+    if len(window) != OI_WINDOW_SIZE or any(b - a != step for a, b in zip(window, window[1:])):
         return skip("INCOMPLETE_STRIKE_GRID")
     if (
         not sample
@@ -2197,6 +2229,10 @@ def entry_scan(
         "source": source,
         "window": rows,
         "writing": writing(rows),
+        "barrier_pressure": {
+            leg: [row["strike"] for row in rows if side * dominance(row) < 0 and weakening_wall(row, side)]
+            for leg, side in (("CE", 1), ("PE", -1))
+        },
         "minimum_by_leg": minimum_by_leg,
         "baseline_at": previous["received_at"],
     }
