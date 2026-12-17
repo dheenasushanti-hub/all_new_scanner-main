@@ -28,7 +28,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
-VERSION = "147.1.1"
+VERSION = "147.2.0"
 # Releases share this on-disk schema so positions and queued alerts survive upgrades.
 STATE_VERSION = "145.0.0"
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -365,11 +365,12 @@ class Upstox:
             raise ProviderError("Incomplete option chain")
         return usable
 
-    def quotes(self, keys: list[str]):
+    def quotes(self, keys: list[str], **request_options):
         if not keys:
             return {}
         data = self.get(
-            "/v2/market-quote/quotes", {"instrument_key": ",".join(dict.fromkeys(keys))}
+            "/v2/market-quote/quotes", {"instrument_key": ",".join(dict.fromkeys(keys))},
+            **request_options,
         )
         if not isinstance(data, dict):
             raise ProviderError("Invalid quote response")
@@ -403,6 +404,10 @@ class Upstox:
             except (AttributeError, DataError, TypeError):
                 continue
         return out
+
+
+    def audit_quotes(self, keys):
+        return self.quotes(keys, timeout=2, attempts=1)
 
 
 @contextmanager
@@ -748,7 +753,7 @@ def directional_context(threes, through, context, signals):
         elif bias == -side and not breakout:
             continue
         allowed.append(signal)
-    if breakout and len(prev) >= 3:
+    if breakout:
         # A break against an established trend needs a rejection or a
         # subsequent continuation. Never relabel the first bounce.
         if bias == -breakout:
@@ -1590,14 +1595,14 @@ def dominance(row):
     return (put - call) / (put + call)
 
 
-def floors(history, rows):
-    """Require typical strength for this strike or the current expiry window.
-
-    The local median caps the requirement when a strike was much farther
-    from ATM earlier in the session. A missing baseline cannot qualify.
-    """
+def floors(history, rows, side):
+    """Compare today's advantage with the typical prior advantage in this direction."""
     local = median(abs(dominance(r)) for r in rows)
-    return {k: min(median(values), local) if values else 1.0 for k, values in history.items()}
+    # Prior dominance on the other side contributes no positive floor.
+    return {
+        strike: max(0.0, min(side * median(values), local)) if values else 1.0
+        for strike, values in history.items()
+    }
 
 
 def writing(rows):
@@ -1661,8 +1666,10 @@ def assess_oi(rows, side, minimum):
             failures.append("TWO_SIDED_WRITING")
         if writers[own]:
             failures.append("OPPOSING_WRITING")
-        if gap <= 0 or margin < threshold:
-            failures.append("INSUFFICIENT_OI_DOMINANCE")
+        if gap <= 0:
+            failures.append("NO_ABSOLUTE_OI_ADVANTAGE")
+        elif margin < threshold:
+            failures.append("BELOW_RELATIVE_OI_FLOOR")
         if fresh <= 0:
             failures.append("OI_DOMINANCE_WEAKENING")
         if not supporting:
@@ -1748,8 +1755,6 @@ def levels(side, spot, context, rows, reference, step):
     for price in sorted(pool, reverse=side < 0):
         if side * (price - spot) <= 0:
             continue
-        if out and abs(out[-1][0] - price) < 0.25 * step:
-            continue
         out.append((price, pool[price]))
     return out
 
@@ -1783,8 +1788,24 @@ def expected_move(spot, vix, minutes):
     return spot * vix / 100 * sqrt(max(0, minutes) / (252 * 375))
 
 
-def risk(row, side, spot, targets, vix, minutes, expiry_day, bid, ask, greeks, lot, fee):
-    """Conservative local Greek approximation, not a forecast or a fill."""
+def risk(
+    row,
+    side,
+    spot,
+    targets,
+    vix,
+    minutes,
+    expiry_day,
+    bid,
+    ask,
+    greeks,
+    lot,
+    fee,
+    *,
+    spot_pace=0.0,
+    adverse_distance=None,
+):
+    """Estimate net premium reward with observable costs and target-specific time."""
     if not all(
         type(greeks.get(k)) in (float, int) and isfinite(greeks[k])
         for k in ("iv", "delta", "theta", "gamma", "volume")
@@ -1795,37 +1816,58 @@ def risk(row, side, spot, targets, vix, minutes, expiry_day, bid, ask, greeks, l
     theta = greeks["theta"]
     gamma = greeks["gamma"]
     volume = greeks["volume"]
-    if not (0 < iv <= 500 and 0 < delta <= 1 and -100000 < theta <= 0 and 0 <= gamma <= 1):
+    if not (iv > 0 and 0 < delta <= 1 and theta <= 0 and gamma >= 0):
         return "INVALID_GREEKS"
+
     spread = ask - bid
-    if not 0 < bid <= ask or spread > min(1.5, ask * (0.01 if expiry_day else 0.015)) or volume < lot:
+    if not 0 < bid <= ask or lot <= 0 or volume < lot:
         return "ILLIQUID"
     if row["premium_change"] <= spread:
         return "MOMENTUM_BELOW_SPREAD"
+
     move = expected_move(spot, vix, minutes)
     d1, d2 = (side * (level - spot) for level in targets)
-    if not 0 < d1 < d2 or d2 > move:
+    row.update(remaining_move=move, target_distance=d2, directional_pace=spot_pace)
+    if not 0 < d1 < d2 or minutes < THREE / MINUTE or move <= 0:
         return "INSUFFICIENT_REMAINING_MOVE"
-    if expiry_day and gamma * d1 > 0.5:
-        return "EXPIRY_GAMMA_RISK"
-    # Charge time to T1 plus a spread and per-unit round trip cost allowance.
-    # Apply the same time model to both objectives. The session deadline is
-    # an upper bound, not the assumed time of every T2 touch.
-    elapsed, elapsed2 = (min(minutes, max(3, minutes * (d / move) ** 2)) for d in (d1, d2))
+
+    def time_to_target(distance):
+        volatility_time = minutes * (distance / move) ** 2
+        pace_time = distance / spot_pace if spot_pace > 0 else float("inf")
+        # Use the volatility estimate within its session horizon. When only
+        # sustained price progress supports the target, budget theta through exit.
+        feasible = min(volatility_time, pace_time) <= minutes
+        cost_time = max(THREE / MINUTE, min(volatility_time, minutes))
+        return feasible, cost_time
+
+    _, elapsed = time_to_target(d1)
+    fits, elapsed2 = time_to_target(d2)
+    if not fits:
+        return "INSUFFICIENT_REMAINING_MOVE"
     decay = abs(theta) * elapsed / 375
     decay2 = abs(theta) * elapsed2 / 375
-    reward2 = delta * d2 - decay2 - spread - fee
-    width = round(min(15.0, max(12.0, 12 + (iv - 12) * 0.12 + spread)), 2)
     reward = delta * d1 - decay - spread - fee
+    reward2 = delta * d2 - decay2 - spread - fee
+
+    # Size protection from the confirmed spot risk and implied noise for one
+    # observation interval. Integrate delta until its adverse value reaches
+    # zero. Gamma is material on expiry, where linear loss would overstate it.
+    noise = expected_move(spot, max(iv, vix), THREE / MINUTE)
+    shock = min(noise, max(0.0, adverse_distance)) if adverse_distance is not None else noise
+    distance = min(shock, delta / gamma) if gamma > 0 else shock
+    premium_risk = (delta - gamma * distance / 2) * distance
+    interval_decay = abs(theta) * (THREE / MINUTE) / 375
+    width = round(min(15.0, max(12.0, premium_risk + interval_decay + spread)), 2)
     rr = reward / (width + fee)
     row.update(
         iv=iv,
         delta=delta,
+        gamma=gamma,
+        expiry_day=expiry_day,
         volume=volume,
         bid=bid,
         ask=ask,
         spread=spread,
-        remaining_move=move,
         theta_cost=decay,
         theta_cost_t2=decay2,
         minutes_t1=elapsed,
@@ -1835,7 +1877,7 @@ def risk(row, side, spot, targets, vix, minutes, expiry_day, bid, ask, greeks, l
         reward=reward,
         rr=rr,
     )
-    if ask <= width:
+    if bid <= width:
         return "PREMIUM_BELOW_RISK"
     if rr < MIN_RR or reward2 <= reward:
         return "NET_RR_OR_T2_DECAY"
@@ -1843,26 +1885,22 @@ def risk(row, side, spot, targets, vix, minutes, expiry_day, bid, ask, greeks, l
 
 
 def rank(rows):
-    eligible = [r for r in rows if not r["failures"]]
-    if not eligible:
-        return None
-    metrics = {
-        "gap": 0.18,
-        "dominance": 0.18,
-        "fresh": 0.14,
-        "momentum": 0.15,
-        "volume": 0.05,
-        "liquidity": 0.05,
-        "delta": 0.05,
-        "rr": 0.20,
-    }
-    for r in eligible:
-        r["momentum"] = r["premium_change"] / r["ask"]
-        r["liquidity"] = 1 / (1 + r["spread"])
-    maxima = {k: max(r[k] for r in eligible) for k in metrics}
-    for r in eligible:
-        r["score"] = sum(w * r[k] / maxima[k] for k, w in metrics.items())
-    return max(eligible, key=lambda r: (r["score"], r["gap"], -r["offset"]))
+    """Rank qualified strikes by OI support first, then by entry quality."""
+    return max(
+        (r for r in rows if not r["failures"]),
+        key=lambda r: (
+            r["gap"],
+            r["dominance"],
+            r["fresh"],
+            r["rr"],
+            r["premium_change"] / r["ask"],
+            -r["spread"] / r["ask"],
+            r["volume"],
+            r["delta"],
+            -r["offset"],
+        ),
+        default=None,
+    )
 
 
 def protection(p, spot, premium):
@@ -1963,8 +2001,8 @@ def oi_floors(samples, rows, through, source, expiry):
         for k, values in history.items():
             c, p = (sample["legs"].get(f"{k:.1f}:{leg}", [None, 0])[1] for leg in LEGS)
             if min(c, p) > 0:
-                values.append(abs(c - p) / (c + p))
-    return floors(history, rows)
+                values.append((p - c) / (c + p))
+    return {leg: floors(history, rows, side) for leg, side in zip(LEGS, (1, -1))}
 
 
 def window_evidence(samples, through, expiry, sample, previous, window, changes):
@@ -2008,6 +2046,39 @@ def recorded_quote(quote):
     if not quote:
         return None
     return {k: quote[k] for k in ("timestamp", "last_price", "bid", "ask") if k in quote}
+
+
+def comparison_quotes(api, contracts, spot, through, expires, clock):
+    """Independent snapshot for replay. It never supplies a live entry quote."""
+    at = clock()
+    if at >= expires:
+        return None
+    index = quote_value(spot, "last_price", through, at)
+    if not index:
+        return None
+    window = option_window(grid_for(contracts), index[0])
+    if len(window) != 5:
+        return None
+    keys = [
+        c["instrument_key"]
+        for c in contracts
+        if c["strike_price"] in (window[0:2] if c["instrument_type"] == "CE" else window[3:5])
+    ]
+    if not keys:
+        return None
+    request = [INDEX, *keys]
+    try:
+        raw = api.audit_quotes(request)
+        quotes = {k: recorded_quote(raw.get(k)) for k in request}
+    except FEED_ERRORS as exc:
+        return {"requested_at": at.isoformat(), "error": str(exc)}
+    received = clock()
+    return {
+        "requested_at": at.isoformat(),
+        "received_at": received.isoformat(),
+        "within_slot": received < expires,
+        "quotes": quotes,
+    }
 
 
 def scan_record(through, bars, option_bars, position, sample, contracts, spot, vix):
@@ -2121,12 +2192,12 @@ def entry_scan(
                 return skip("INCOMPLETE_PREMIUM_OR_OI")
     rows = window_evidence(state["samples"], through, expiry, sample, previous, window, changes)
     expiry_day = expiry == now.date().isoformat()
-    minimum = oi_floors(state["samples"], rows, through, source, expiry)
+    minimum_by_leg = oi_floors(state["samples"], rows, through, source, expiry)
     result["oi_update"] = {
         "source": source,
         "window": rows,
         "writing": writing(rows),
-        "minimum": minimum,
+        "minimum_by_leg": minimum_by_leg,
         "baseline_at": previous["received_at"],
     }
     closed = [b for b in bars if b.start < through]
@@ -2160,10 +2231,9 @@ def entry_scan(
         ):
             ev["decision"] = "FRESH_STRUCTURE_REQUIRED"
             continue
+        minimum = minimum_by_leg["CE" if side == 1 else "PE"]
         ev.update(
-            screen_setup(
-                signal, context, closed[-1], spot, expiry_day, rows, minimum, references, step
-            )
+            screen_setup(signal, context, closed[-1], spot, expiry_day, rows, minimum, references, step)
         )
         if ev["decision"] == "AWAITING_QUOTES":
             qualified.append(ev)
@@ -2176,6 +2246,17 @@ def entry_scan(
         other["decision"] = "LOWER_PRIORITY_SAME_DIRECTION"
     signal = ev["signal"]
     side = signal["side"]
+    movements = [
+        *context.get("recent_structure", {}).get("close_changes", ()),
+        context["close"] - context["open"],
+    ]
+    # Credit directional pace only when the existing continuation window
+    # confirms sustained progress. Use its slowest move, not the breakout spike.
+    pace = (
+        max(0.0, min(side * change for change in movements)) / (THREE / MINUTE)
+        if len(movements) == 3 and signal["kind"] == "CONTINUATION"
+        else 0.0
+    )
     kind = "CE" if side == 1 else "PE"
     goals = [k for k, _ in ev["objectives"]]
     checks = ev["strike_checks"]
@@ -2195,31 +2276,30 @@ def entry_scan(
             continue
         r.update(key=key, name=name)
         keys.append(key)
+    if not keys:
+        ev["decision"] = "NO_ELIGIBLE_STRIKE"
+        return skip(ev["decision"])
     try:
-        quotes = get_quotes(keys + [INDEX]) if keys else {}
+        quotes = get_quotes(keys + [INDEX])
     except FEED_ERRORS as exc:
         result["decision_error"] = str(exc)
         result["quote_check"] = {"missing": [INDEX, *keys]}
         return skip("QUOTE_UNAVAILABLE")
     now = clock()
-    if keys:
-        result["quote_check"] = {
-            "at": now.isoformat(),
-            "quotes": {key: recorded_quote(quotes.get(key)) for key in [INDEX, *keys]},
-        }
+    result["quote_check"] = {
+        "at": now.isoformat(),
+        "quotes": {key: recorded_quote(quotes.get(key)) for key in [INDEX, *keys]},
+    }
     fresh = quote_value(quotes.get(INDEX), "last_price", through, now)
     if now >= min(cutoff, through + THREE) or (
-        keys
-        and (
-            not fresh
-            or fresh[1] < live[1]
-            or option_window(grid, fresh[0]) != window
-            or price_check(signal, context, closed[-1], fresh[0], expiry_day)
-            or levels(side, fresh[0], context, rows, references, step)[:2] != ev["objectives"]
-            or any(
-                min(spot, fresh[0]) <= price <= max(spot, fresh[0]) and price != spot
-                for price, _ in references
-            )
+        not fresh
+        or fresh[1] < live[1]
+        or option_window(grid, fresh[0]) != window
+        or price_check(signal, context, closed[-1], fresh[0], expiry_day)
+        or levels(side, fresh[0], context, rows, references, step)[:2] != ev["objectives"]
+        or any(
+            min(spot, fresh[0]) <= price <= max(spot, fresh[0]) and price != spot
+            for price, _ in references
         )
     ):
         return skip("ENTRY_MOVED_OR_EXPIRED")
@@ -2243,9 +2323,7 @@ def entry_scan(
         ):
             r["failures"].append("STALE_QUOTE")
             continue
-        if bid[0] <= previous["premiums"][r["name"]] or bid[0] < sample["premiums"][r["name"]] - max(
-            ask[0] - bid[0], 0.25
-        ):
+        if bid[0] <= previous["premiums"][r["name"]] or ask[0] < sample["premiums"][r["name"]]:
             r["failures"].append("PREMIUM_REVERSED")
             continue
         # Retain the inputs that determined acceptance or rejection, so a
@@ -2263,6 +2341,8 @@ def entry_scan(
             greeks={field: quote.get(field) for field in ("iv", "delta", "gamma", "theta", "volume")},
             lot=listed[key]["lot_size"],
             fee=fee,
+            spot_pace=pace,
+            adverse_distance=side * (fresh[0] - signal["invalidation"]),
         )
         r.update(risk_inputs=inputs, quote_at=bid[1].isoformat(), spot_at=fresh[1].isoformat())
         error = risk(r, **inputs)
@@ -2527,6 +2607,22 @@ def _run_market(
             opening_map=decision_map,
             entry_history=entry_history,
         )
+        if (
+            sample
+            and (not position_before or management["action"] == "EXIT")
+            and through > opens
+            and hasattr(api, "audit_quotes")
+        ):
+            capture = comparison_quotes(
+                api,
+                contracts,
+                spot_quote,
+                through,
+                min(deadline, through + THREE, day_time(started, 15, 0)),
+                clock,
+            )
+            if capture is not None:
+                result["replay"]["comparison_quotes"] = capture
         if sample and snapshot_in_slot(sample, through):
             remember_chain(state, sample)
         if map_future:

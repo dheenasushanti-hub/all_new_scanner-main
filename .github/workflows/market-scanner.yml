@@ -51,7 +51,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(python market_scanner.py --version)" = "147.1.1"
+          test "$(python market_scanner.py --version)" = "147.2.0"
           python -m py_compile market_scanner.py
           test "$(git branch --show-current)" = "$DEFAULT_BRANCH"
           git fetch origin "$DEFAULT_BRANCH"
@@ -111,6 +111,7 @@ jobs:
           UPSTOX_ANALYTICS_TOKEN: ${{ secrets.UPSTOX_ANALYTICS_TOKEN }}
           NSE_GATEWAY_URL: ${{ vars.NSE_GATEWAY_URL }}
           NSE_GATEWAY_TOKEN: ${{ secrets.NSE_GATEWAY_TOKEN }}
+          ROUND_TRIP_POINTS: ${{ vars.ROUND_TRIP_POINTS || '0.75' }}
           VERIFIED_ID: ${{ inputs.verified_id }}
         shell: bash
         run: |
