@@ -1,7 +1,6 @@
-name: NIFTY scanner v147
+name: NIFTY scanner v148
 
 on:
-  # Point both Cloudflare dispatches to this workflow: preopen at 08:51 and scan from 09:15 IST.
   workflow_call:
     inputs:
       operation:
@@ -12,13 +11,13 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: v147 scanner operation
+        description: Scanner operation
         type: choice
         options: [scan, preopen, reconcile_flat, requeue_alert]
         default: scan
         required: true
       verified_id:
-        description: Exact position or alert ID after broker or mailbox verification
+        description: Verified position or alert ID
         type: string
 
 permissions:
@@ -27,86 +26,39 @@ permissions:
 jobs:
   scanner:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
     environment: Production
+    timeout-minutes: 12
     concurrency:
       group: nifty-market-scanner
       cancel-in-progress: false
     env:
       V146_MODE: live
       STATE_FILE: state/market_state_v145_live.json
-      NOTIFICATION_CLAIM_TOKEN: ${{ github.run_id }}:${{ github.run_attempt }}:v147
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      NOTIFICATION_CLAIM_TOKEN: ${{ github.run_id }}:${{ github.run_attempt }}:v148
       OPERATION: ${{ inputs.operation }}
     steps:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.event.repository.default_branch }}
-          fetch-depth: 0
       - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
-      - name: Verify release, branch and reference handoff
+      - name: Verify checkout and scanner
         id: release
         shell: bash
         run: |
           set -euo pipefail
-          test "$(python market_scanner.py --version)" = "147.4.0"
-          python -m py_compile market_scanner.py
           test "$(git branch --show-current)" = "$DEFAULT_BRANCH"
           git fetch origin "$DEFAULT_BRANCH"
           test "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)"
-          if [[ "$OPERATION" == scan ]]; then
-            python - <<'PY'
-          from datetime import datetime
-          from hashlib import sha256
-          import json
-          import os
-          from pathlib import Path
-
-          from market_scanner import IST, load, save
-
-          unresolved = {"PENDING", "CLAIMED", "DELIVERY_UNCERTAIN"}
-          for legacy in ("state/market_state_v141_live.json", "state/market_state_v120_3.json"):
-              path = Path(legacy)
-              if path.exists():
-                  old = json.loads(path.read_text())
-                  if old["position"] or any(item["status"] in unresolved for item in old["outbox"]):
-                      raise SystemExit(f"Open legacy position or unresolved alerts in {legacy}")
-
-          source = Path("state/market_state_v142_live.json")
-          if source.exists():
-              old = json.loads(source.read_text())
-              if old["version"] != "142.0.0":
-                  raise SystemExit(f"Unexpected legacy state version in {source}")
-              if any(item["status"] in unresolved for item in old["outbox"]):
-                  raise SystemExit(f"Unresolved alerts require verification in {source}")
-              position = old["position"]
-              if position:
-                  fingerprint = sha256(
-                      json.dumps(position, sort_keys=True, allow_nan=False).encode()
-                  ).hexdigest()
-                  destination = Path(os.environ["STATE_FILE"])
-                  state = load(destination, datetime.now(IST).date())
-                  migrated = state.get("v142_position_handoff")
-                  if migrated is None:
-                      if state["position"]:
-                          raise SystemExit("Both v142 and v147 have open positions")
-                      state["position"] = position
-                      if state["day"] == old["day"]:
-                          state["consumed"] = sorted(set(state["consumed"]) | set(old["consumed"]))
-                      state["v142_position_handoff"] = fingerprint
-                      save(destination, state)
-                      print(json.dumps({"decision": "V142_POSITION_IMPORTED", "position_id": position["id"]}))
-                  elif migrated != fingerprint:
-                      raise SystemExit("The v142 position changed after handoff. Verify both states.")
-          PY
-          fi
+          test "$(python market_scanner.py --version)" = "148.0.0"
+          python -m py_compile market_scanner.py
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
 
-      - name: Run v147
-        id: run
+      - name: Run scanner
+        id: scanner
         env:
           UPSTOX_ANALYTICS_TOKEN: ${{ secrets.UPSTOX_ANALYTICS_TOKEN }}
           NSE_GATEWAY_URL: ${{ vars.NSE_GATEWAY_URL }}
@@ -117,14 +69,14 @@ jobs:
         run: |
           set -euo pipefail
           case "$OPERATION" in
-            preopen) python market_scanner.py --preopen ;;
             scan) python market_scanner.py --scan ;;
+            preopen) python market_scanner.py --preopen ;;
             reconcile_flat) MANUAL_FLAT_CONFIRMED=1 python market_scanner.py --reconcile-flat "$VERIFIED_ID" ;;
             requeue_alert) MANUAL_ALERT_UNDELIVERED_CONFIRMED=1 python market_scanner.py --requeue-alert "$VERIFIED_ID" ;;
             *) exit 1 ;;
           esac
 
-      - name: Persist v147 state and audit before SMTP
+      - name: Persist scanner state and audit
         id: persisted
         if: ${{ always() && steps.release.outcome == 'success' }}
         shell: bash
@@ -132,16 +84,16 @@ jobs:
           set -euo pipefail
           if [[ -f "$STATE_FILE" ]]; then git add -f -- "$STATE_FILE"; fi
           shopt -s nullglob
-          audits=(audit/market_scan_v147_"${V146_MODE}"_*.jsonl)
+          audits=(audit/market_scan_v148_live_*.jsonl)
           if (( ${#audits[@]} )); then git add -f -- "${audits[@]}"; fi
           if ! git diff --cached --quiet; then
-            git commit -m "Persist v147 $V146_MODE state and audit"
+            git commit -m "Persist v148 live state and audit"
             git push origin "HEAD:$DEFAULT_BRANCH"
           fi
 
-      - name: Arm and persist delivery before SMTP
+      - name: Arm alerts and persist before contacting SMTP
         id: armed
-        if: ${{ always() && steps.run.outcome == 'success' && steps.persisted.outcome == 'success' && env.OPERATION == 'scan' }}
+        if: ${{ always() && steps.persisted.outcome == 'success' && steps.scanner.outcome != 'skipped' && env.OPERATION == 'scan' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -149,12 +101,12 @@ jobs:
           python market_scanner.py --arm-delivery
           git add -f -- "$STATE_FILE"
           if ! git diff --cached --quiet; then
-            git commit -m "Arm v147 SMTP delivery"
+            git commit -m "Arm v148 SMTP delivery"
             git push origin "HEAD:$DEFAULT_BRANCH"
           fi
 
-      - name: Deliver only durably armed alerts
-        id: delivered
+      - name: Send durably armed alerts
+        id: smtp
         if: ${{ always() && steps.armed.outcome == 'success' }}
         env:
           EMAIL_SENDER: ${{ secrets.EMAIL_SENDER }}
@@ -167,12 +119,12 @@ jobs:
           if [[ -f "$STATE_FILE" ]]; then python market_scanner.py --deliver-armed; fi
 
       - name: Persist SMTP outcome
-        if: ${{ always() && steps.delivered.outcome != 'skipped' }}
+        if: ${{ always() && steps.smtp.outcome != 'skipped' && steps.armed.outcome == 'success' }}
         shell: bash
         run: |
           set -euo pipefail
           if [[ -f "$STATE_FILE" ]]; then git add -f -- "$STATE_FILE"; fi
           if ! git diff --cached --quiet; then
-            git commit -m "Persist v147 SMTP outcome"
+            git commit -m "Persist v148 SMTP outcome"
             git push origin "HEAD:$DEFAULT_BRANCH"
           fi

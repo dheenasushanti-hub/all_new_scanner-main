@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""NIFTY v147 price and open-interest scanner. Python 3.11, standard library only."""
+"""NIFTY option alerts and timestamped replay. The decision engine has no I/O."""
 
 from __future__ import annotations
 
 import argparse
 import copy
-import fcntl
 import json
 import math
 import os
@@ -13,3225 +12,1656 @@ import smtplib
 import ssl
 import sys
 import tempfile
-import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from email.message import EmailMessage
 from hashlib import sha256
-from math import isfinite, sqrt
 from pathlib import Path
 from statistics import median
-from typing import Any, Callable
+from typing import Callable
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode
-from urllib.request import Request, urlopen
+from urllib.parse import quote, urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-VERSION = "147.4.0"
-# Releases share this on-disk schema so positions and queued alerts survive upgrades.
-STATE_VERSION = "145.0.0"
+VERSION = "148.0.0"
+STATE_SCHEMA = "145.0.0"
 IST = timezone(timedelta(hours=5, minutes=30))
-INDEX = "NSE_INDEX|Nifty 50"
-INDIA_VIX = "NSE_INDEX|India VIX"
 MINUTE = timedelta(minutes=1)
-THREE = 3 * MINUTE
-ALERT_KINDS = {"ENTRY", "SL_REVISED", "T1", "T2", "T2_REVISED", "EXIT"}
-REVERSAL_KINDS = {"DOUBLE_REJECTION", "WICK_RETEST"}
+INTERVAL = 3 * MINUTE
+INDEX = "NSE_INDEX|Nifty 50"
+VIX = "NSE_INDEX|India VIX"
+LEGS = ("CE", "PE")
+MIN_RR = 1.05
+MIN_TRAIL, MAX_TRAIL = 12.0, 15.0
+EXCHANGE_MINUTES = 375
+TRADING_DAYS = 252
+OPENING_REFERENCE_WING = 10
 
 
 class ScannerError(RuntimeError):
-    pass
+    """An input, provider, or state dependency was unavailable."""
 
 
-class ProviderError(ScannerError):
-    pass
-
-
-class DataError(ScannerError):
-    pass
-
-
-def finite_json_float(value: Any) -> float:
-    f = float(value)
-    if not math.isfinite(f):
-        raise ValueError("nonfinite value")
-    return f
-
-
-def timestamp(value: Any) -> datetime:
-    if isinstance(value, bool) or value is None:
-        raise DataError("Invalid timestamp")
-    try:
-        if isinstance(value, (int, float)) or (
-            isinstance(value, str) and value.isdigit()
-        ):
-            n = float(value)
-            if not math.isfinite(n):
-                raise ValueError("nonfinite timestamp")
-            dt = datetime.fromtimestamp(n / 1000 if n > 1e11 else n, timezone.utc)
-        else:
-            dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-        if dt.tzinfo is None:
-            raise ValueError("timezone absent")
-        return dt.astimezone(IST)
-    except (ValueError, OverflowError, TypeError) as exc:
-        raise DataError("Invalid timestamp") from exc
-
-
-def read_number(value: Any, name: str, *, positive=False, nonnegative=False) -> float:
+def timestamp(value: str | int | float) -> datetime:
     if isinstance(value, bool):
-        raise DataError("Boolean numeric field " + name)
+        raise ValueError("Invalid timestamp")
+    if isinstance(value, (int, float)):
+        return datetime.fromtimestamp(value / 1000, IST)
+    value = datetime.fromisoformat(value)
+    if value.tzinfo is None:
+        raise ValueError("Timestamp requires a time zone")
+    return value.astimezone(IST)
+
+
+def instant(day: date, hour: int, minute: int) -> datetime:
+    return datetime(day.year, day.month, day.day, hour, minute, tzinfo=IST)
+
+
+def number(value, *, minimum=None) -> float:
+    if isinstance(value, bool):
+        raise ValueError("Expected a number")
+    result = float(value)
+    if not math.isfinite(result) or minimum is not None and result < minimum:
+        raise ValueError("Number is outside its valid range")
+    return result
+
+
+def optional(value, *, minimum=None) -> float | None:
     try:
-        n = float(value)
-    except (ValueError, TypeError) as exc:
-        raise DataError("Invalid numeric field " + name) from exc
-    if not math.isfinite(n) or (positive and n <= 0) or (nonnegative and n < 0):
-        raise DataError("Nonfinite/out of range " + name)
-    return n
+        return number(value, minimum=minimum)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 @dataclass(frozen=True)
-class Candle:
+class Bar:
     start: datetime
     open: float
     high: float
     low: float
     close: float
-    volume: float = 0.0
+    volume: float
 
-    def __post_init__(self):
-        if self.start.tzinfo is None or self.start.second or self.start.microsecond:
-            raise DataError("Candle start must be timezone-aware, minute aligned")
-        values = (self.open, self.high, self.low, self.close, self.volume)
-        if (
-            not all(math.isfinite(x) for x in values)
-            or min(values[:4]) <= 0
-            or self.volume < 0
-        ):
-            raise DataError("Invalid OHLCV")
-        if (
-            self.low > min(self.open, self.close)
-            or self.high < max(self.open, self.close)
-            or self.high < self.low
-        ):
-            raise DataError("Impossible OHLC")
-
-
-def day_time(now: datetime, hour: int, minute: int) -> datetime:
-    return now.astimezone(IST).replace(
-        hour=hour, minute=minute, second=0, microsecond=0
-    )
-
-
-def serialize_bar(c: Candle) -> list[Any]:
-    return [c.start.isoformat(), c.open, c.high, c.low, c.close, c.volume]
-
-
-def parse_candles(raw: list, now: datetime) -> list[Candle]:
-    """Drop uncompleted bars; refuse inconsistent duplicates, duplicates do not shadow data."""
-    if not isinstance(raw, list):
-        raise DataError("Candle payload must be list")
-    unique: dict[datetime, Candle] = {}
-    for row in raw:
-        try:
-            if not isinstance(row, (list, tuple)) or len(row) < 5:
-                raise DataError("Malformed candle row")
-            start = timestamp(row[0])
-            if start.second or start.microsecond:
-                raise DataError("Unaligned candle")
-            if start + timedelta(minutes=1) > now - timedelta(seconds=1):
-                continue
-            c = Candle(
-                start,
-                *(
-                    read_number(row[i], f"candle_{i}", positive=True)
-                    for i in range(1, 5)
-                ),
-                (
-                    read_number(row[5], "volume", nonnegative=True)
-                    if len(row) > 5
-                    else 0.0
-                ),
-            )
-        except (DataError, TypeError) as exc:
-            raise DataError("Invalid OHLC row") from exc
-        if c.start in unique and c != unique[c.start]:
-            raise DataError("Conflicting duplicate candles")
-        unique[c.start] = c
-    ordered = sorted(unique.values(), key=lambda c: c.start)
-    if not ordered:
-        raise DataError("No completed candles")
-    return ordered
-
-
-def aggregate(
-    bars: list[Candle], duration: int, session_open: datetime
-) -> list[Candle]:
-    groups: dict[datetime, list[Candle]] = {}
-    for bar in bars:
-        offset = (bar.start - session_open) // MINUTE
-        if offset >= 0:
-            start = session_open + (offset // duration) * duration * MINUTE
-            groups.setdefault(start, []).append(bar)
-    return [
-        Candle(
-            start,
-            group[0].open,
-            max(bar.high for bar in group),
-            min(bar.low for bar in group),
-            group[-1].close,
-            sum(bar.volume for bar in group),
-        )
-        for start, group in sorted(groups.items())
-        if len(group) == duration
-        and all(bar.start == start + i * MINUTE for i, bar in enumerate(group))
-    ]
-
-
-class Upstox:
-
-    def __init__(self, token: str):
-        if not token or any((c in token for c in "\r\n")):
-            raise ProviderError("UPSTOX_ANALYTICS_TOKEN missing or invalid")
-        self._token = token
-
-    source = "UPSTOX"
-    endpoint = "https://api.upstox.com"
-
-    def get(
-        self, path: str, params: dict | None = None, *, timeout: int = 7, attempts: int = 2
-    ):
-        url = (
-            self.endpoint
-            + path
-            + ("?" + urlencode(params) if params else "")
-        )
-        req = Request(
-            url,
-            headers={
-                "Authorization": "Bearer " + self._token,
-                "Accept": "application/json",
-                "User-Agent": f"nifty-scanner/{VERSION}",
-            },
-        )
-        for attempt in range(attempts):
-            try:
-                with urlopen(req, timeout=timeout) as r:
-
-                    def reject_constant(value):
-                        raise ValueError("Invalid numeric JSON")
-
-                    obj = json.load(
-                        r, parse_constant=reject_constant, parse_float=finite_json_float
-                    )
-                if (
-                    not isinstance(obj, dict)
-                    or obj.get("status") != "success"
-                    or "data" not in obj
-                ):
-                    raise ProviderError(
-                        "Upstox returned an unsuccessful or invalid response"
-                    )
-                return obj["data"]
-            except HTTPError as e:
-                if e.code in (429, 500, 502, 503, 504) and attempt + 1 < attempts:
-                    time.sleep(1 + attempt)
-                    continue
-                raise ProviderError(f"Upstox request failed HTTP {e.code}") from None
-            except (URLError, TimeoutError, OSError, ValueError):
-                if attempt + 1 < attempts:
-                    time.sleep(1 + attempt)
-                    continue
-                raise ProviderError(
-                    "Upstox request failed or returned invalid JSON"
-                ) from None
-        raise ProviderError("Upstox request failed")
-
-    def candles(self, key=INDEX):
-        data = self.get(
-            "/v3/historical-candle/intraday/" + quote(key, safe="") + "/minutes/1"
-        )
-        if not isinstance(data, dict) or not isinstance(data.get("candles"), list):
-            raise ProviderError("Invalid candle response")
-        return data["candles"]
-
-    def contracts(self, today: date):
-        data = self.get("/v2/option/contract", {"instrument_key": INDEX})
-        if not isinstance(data, list):
-            raise ProviderError("Invalid option contract response")
-        rows = []
-        for r in data:
-            if not isinstance(r, dict):
-                raise ProviderError("Malformed contract record")
-            if r.get("underlying_key") != INDEX or r.get("instrument_type") not in (
-                "CE",
-                "PE",
-            ):
-                continue
-            try:
-                exp = date.fromisoformat(str(r["expiry"]))
-            except (ValueError, KeyError):
-                continue
-            if exp >= today:
-                try:
-                    strike = read_number(
-                        r["strike_price"], "listed_strike", positive=True
-                    )
-                    lot = read_number(r["lot_size"], "listed_lot", positive=True)
-                    key = r["instrument_key"]
-                    if not lot.is_integer() or not isinstance(key, str) or not key:
-                        continue
-                except (DataError, KeyError):
-                    continue
-                rows.append(
-                    {
-                        "expiry": exp.isoformat(),
-                        "instrument_key": key,
-                        "instrument_type": r["instrument_type"],
-                        "strike_price": strike,
-                        "lot_size": int(lot),
-                    }
-                )
-        if not rows:
-            return None, []
-        expiry = min((date.fromisoformat(r["expiry"]) for r in rows)).isoformat()
-        return (expiry, [r for r in rows if r["expiry"] == expiry])
-
-    def chain(self, expiry: str, contracts: list[dict]):
-        data = self.get(
-            "/v2/option/chain", {"instrument_key": INDEX, "expiry_date": expiry},
-            timeout=3, attempts=1,
-        )
-        if not isinstance(data, list) or not data:
-            raise ProviderError("Empty option chain")
-        valid = {
-            r["instrument_key"]: (float(r["strike_price"]), r["instrument_type"])
-            for r in contracts
-            if r.get("instrument_key") and r.get("strike_price") is not None
-        }
-        result = {}
-        repeated = set()
-        for row in data:
-            if (
-                not isinstance(row, dict)
-                or row.get("underlying_key") != INDEX
-                or row.get("expiry") != expiry
-            ):
-                continue
-            try:
-                strike = read_number(
-                    row.get("strike_price"), "chain strike", positive=True
-                )
-            except DataError:
-                continue
-            for side, field in (("CE", "call_options"), ("PE", "put_options")):
-                option = row.get(field)
-                if not isinstance(option, dict):
-                    continue
-                key = option.get("instrument_key")
-                if not isinstance(key, str) or valid.get(key) != (strike, side):
-                    continue
-                if key in result:
-                    repeated.add(key)
-                market = option.get("market_data") or {}
-                try:
-                    oi = read_number(market.get("oi"), "live OI", nonnegative=True)
-                except (AttributeError, DataError):
-                    oi = None
-                prices = {}
-                if isinstance(market, dict):
-                    for source, name in (("bid_price", "bid"), ("ask_price", "ask"), ("ltp", "ltp")):
-                        try:
-                            prices[name] = read_number(market.get(source), name, positive=True)
-                        except DataError:
-                            prices[name] = None
-                greeks = option.get("option_greeks") or {}
-                for name in ("iv","delta","theta","gamma","volume"):
-                    try:
-                        prices[name] = read_number((market if name=="volume" else greeks).get(name),name)
-                    except (AttributeError,DataError):
-                        prices[name] = None
-                result[key] = {
-                    **prices,
-                    "instrument_key": key,
-                    "expiry": expiry,
-                    "strike": strike,
-                    "side": side,
-                    "oi": oi if oi is not None and oi.is_integer() else None,
-                }
-        usable = [row for key, row in result.items() if key not in repeated]
-        if not usable:
-            raise ProviderError("Incomplete option chain")
-        return usable
-
-    def quotes(self, keys: list[str], **request_options):
-        if not keys:
-            return {}
-        data = self.get(
-            "/v2/market-quote/quotes", {"instrument_key": ",".join(dict.fromkeys(keys))},
-            **request_options,
-        )
-        if not isinstance(data, dict):
-            raise ProviderError("Invalid quote response")
-        out = {}
-        for q in data.values():
-            if not isinstance(q, dict):
-                continue
-            key = q.get("instrument_token")
-            stamp = q.get("timestamp")
-            if key not in keys or not stamp:
-                continue
-            try:
-                if key in (INDEX, INDIA_VIX):
-                    quoted = {
-                        "last_price": read_number(
-                            q.get("last_price"), "last price", positive=True
-                        )
-                    }
-                else:
-                    depth = q.get("depth") or {}
-                    buys = depth.get("buy") or []
-                    sells = depth.get("sell") or []
-                    quoted = {}
-                    for field, levels in (("bid", buys), ("ask", sells)):
-                        price = (levels[0] or {}).get("price") if levels else None
-                        try:
-                            quoted[field] = read_number(price, field, positive=True)
-                        except DataError:
-                            quoted[field] = 0.0
-                out[key] = {**quoted, "timestamp": stamp}
-            except (AttributeError, DataError, TypeError):
-                continue
-        return out
-
-
-    def audit_quotes(self, keys):
-        return self.quotes(keys, timeout=2, attempts=1)
-
-
-@contextmanager
-def local_lock(state_path: Path):
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(str(state_path) + ".lock", "a+") as f:
-        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        try:
-            yield
-        finally:
-            fcntl.flock(f, fcntl.LOCK_UN)
-
-
-def append_audit(path: Path, event: dict):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as f:
-        f.write(
-            json.dumps(event, sort_keys=True, allow_nan=False, separators=(",", ":"))
-            + "\n"
-        )
-        f.flush()
-        os.fsync(f.fileno())
-
-
-def arm_delivery(state: dict, token: str, now: datetime) -> int:
-    if not token:
-        raise ScannerError("Notification claim token required")
-    count = 0
-    for e in state["outbox"]:
-        if (
-            e.get("kind") in ALERT_KINDS
-            and e.get("status") == "CLAIMED"
-            and e.get("claim") == token
-        ):
-            # MUST be COMMITTED and PUSHED before the first SMTP socket.
-            e.update(
-                status="DELIVERY_UNCERTAIN",
-                attempted_at=now.isoformat(),
-                smtp_stage="ARMED_NO_NETWORK",
-            )
-            count += 1
-    return count
-
-
-FEED_ERRORS = (ScannerError, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError)
-
-
-def grid_for(contracts: list[dict]) -> list[float]:
-    return sorted({c["strike_price"] for c in contracts})
-
-
-def atm_index(grid: list[float], spot: float) -> int:
-    return min(range(len(grid)), key=lambda i: abs(grid[i] - spot))
-
-
-def opening_band(grid: list[float], close: float) -> list[float]:
-    if not grid:
-        return []
-    index = atm_index(grid, close)
-    return grid[max(0, index - 10) : index + 11]
-
-
-def nearby_oi_pivots(grid, close, closing):
-    """Keep nearby paired concentrations on either side of the prior close."""
-    pivots = []
-    for strike in option_window(grid, close, wing=2):
-        call, put = closing.get((strike, "CE")), closing.get((strike, "PE"))
-        if call is None or put is None or call == put:
-            continue
-        side = "CE" if call > put else "PE"
-        pivots.append({"price": strike, "side": side,
-                       "role": "RESISTANCE" if side == "CE" else "SUPPORT",
-                       "closing_oi": max(call, put), "opposite_closing_oi": min(call, put)})
-    return pivots
-
-
-def opening_map(
-    prior: Candle,
-    expiry: str,
-    grid: list[float],
-    opening: dict,
-    closing: dict,
-    source_at: datetime,
-) -> dict:
-    """Rank each leg independently. Keep nearby buildup strikes at their own prices."""
-    band = opening_band(grid, prior.close)
-    levels, scores, missing = [], [], []
-    for side, prefix, role in (("PE", "S", "SUPPORT"), ("CE", "R", "RESISTANCE")):
-        known = []
-        for strike in band:
-            key = (strike, side)
-            if key not in closing:
-                missing.append({"strike": strike, "side": side})
-                continue
-            change = closing[key] - opening[key] if key in opening else None
-            known.append(
-                {
-                    "price": strike,
-                    "side": side,
-                    "role": role,
-                    "opening_oi": opening.get(key),
-                    "closing_oi": closing[key],
-                    "change": change,
-                }
-            )
-        known.sort(
-            key=lambda row: (
-                -row["closing_oi"],
-                abs(row["price"] - prior.close),
-                row["price"],
-            )
-        )
-        for rank, row in enumerate(known, 1):
-            row["close_rank"] = rank
-        primary = sorted(
-            [row for row in known if row["closing_oi"] > 0][:2],
-            key=lambda row: (abs(row["price"] - prior.close), row["price"]),
-        )
-        primary_indices = {band.index(row["price"]) for row in primary}
-        labels = {row["price"]: f"{prefix}{i}" for i, row in enumerate(primary, 1)}
-        for row in known:
-            strike = row["price"]
-            label = labels.get(strike)
-            adjacent = any(abs(band.index(strike) - i) == 1 for i in primary_indices)
-            if label or (adjacent and row["change"] is not None and row["change"] > 0):
-                levels.append(
-                    {
-                        **row,
-                        "label": label or f"{side}_{strike:g}",
-                        "reason": (
-                            "CLOSING_CONCENTRATION" if label else "ADJACENT_BUILDUP"
-                        ),
-                    }
-                )
-        scores.extend(known)
-    pivots = nearby_oi_pivots(grid, prior.close, closing)
-    nearby = [p for p in pivots if (p["side"] == "CE" and p["price"] > prior.close)
-              or (p["side"] == "PE" and p["price"] < prior.close)]
-    return {
-        "session": prior.start.date().isoformat(),
-        "expiry": expiry,
-        "source_at": source_at.isoformat(),
-        "strike_step": min((b - a for a, b in zip(grid, grid[1:])), default=50.0),
-        "prior": serialize_bar(prior),
-        "levels": levels,
-        "nearby_levels": nearby,
-        "nearby_pivots": pivots,
-        "scores": scores,
-        "missing": missing,
-    }
-
-
-class MarketData(Upstox):
-    def bounds(self, day: date) -> tuple[datetime, datetime] | None:
-        rows = self.get(f"/v2/market/timings/{day}")
-        if not isinstance(rows, list):
-            raise ProviderError("INVALID_EXCHANGE_CALENDAR")
-        sessions = set()
-        for row in rows:
-            if row.get("exchange") != "NFO":
-                continue
-            start, end = timestamp(row["start_time"]), timestamp(row["end_time"])
-            if start.date() == day and start < end:
-                if (start.hour, start.minute) == (9, 15):
-                    end = min(end, day_time(start, 15, 30))
-                sessions.add((start, end))
-        if len(sessions) > 1:
-            raise ProviderError("MULTIPLE_EXCHANGE_SESSIONS")
-        return next(iter(sessions), None)
-
-    def historical(self, key: str, interval: str, start: date, end: date) -> list:
-        data = self.get(
-            f"/v3/historical-candle/{quote(key, safe='')}/{interval}/{end}/{start}"
-        )
-        if not isinstance(data, dict) or not isinstance(data.get("candles"), list):
-            raise ProviderError("INVALID_HISTORICAL_CANDLES")
-        return data["candles"]
-
-    def prior_map(self, today: date, expiry: str, contracts: list[dict]) -> dict:
-        raw = self.historical(
-            INDEX, "days/1", today - timedelta(days=45), today - timedelta(days=1)
-        )
-        prior = parse_candles(raw, datetime.combine(today, datetime.min.time(), IST))[
-            -1
-        ]
-        day = today - timedelta(days=1)
-        while day > prior.start.date():
-            if self.bounds(day):
-                raise ProviderError("LATEST_COMPLETED_SESSION_INDEX_CANDLE_MISSING")
-            day -= timedelta(days=1)
-        bounds = self.bounds(prior.start.date())
-        if not bounds:
-            raise ProviderError("PRIOR_INDEX_CANDLE_HAS_NO_EXCHANGE_SESSION")
-        opens, closes = bounds
-        grid = grid_for(contracts)
-        band = set(opening_band(grid, prior.close))
-        to_fetch = [c for c in contracts if c["strike_price"] in band]
-
-        def read_leg(contract):
-            ends = {}
-            try:
-                rows = self.historical(
-                    contract["instrument_key"], "minutes/1", day, day
-                )
-                for row in rows:
-                    at = timestamp(row[0])
-                    if at in (opens, closes - MINUTE) and len(row) >= 7:
-                        try:
-                            oi = read_number(row[6], "historical OI", nonnegative=True)
-                        except DataError:
-                            continue
-                        if oi.is_integer():
-                            if at in ends and ends[at] != int(oi):
-                                raise DataError("CONFLICTING_HISTORICAL_OI")
-                            ends[at] = int(oi)
-            except FEED_ERRORS as exc:
-                return contract, {}, str(exc)
-            return contract, ends, None
-
-        opening, closing, errors = {}, {}, []
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            for contract, ends, error in pool.map(read_leg, to_fetch):
-                key = (contract["strike_price"], contract["instrument_type"])
-                if error:
-                    errors.append({"strike": key[0], "side": key[1], "reason": error})
-                if opens in ends:
-                    opening[key] = ends[opens]
-                if closes - MINUTE in ends:
-                    closing[key] = ends[closes - MINUTE]
-        result = opening_map(prior, expiry, grid, opening, closing, closes)
-        result["errors"] = errors
-        return result
+    def serialize(self) -> list:
+        return [self.start.isoformat(), self.open, self.high, self.low, self.close, self.volume]
 
 
 @dataclass(frozen=True)
-class Level:
+class Reading:
+    at: datetime
     price: float
-    role: str
-    label: str
 
 
-def market_levels(mapping: dict | None) -> list[Level]:
-    if not mapping:
-        return []
-    prior = mapping["prior"]
-    levels = [
-        Level(row["price"], row["role"], row["label"]) for row in mapping["levels"]
-    ]
-    return levels + [
-        Level(prior[2], "RESISTANCE", "PRIOR_HIGH"),
-        Level(prior[3], "SUPPORT", "PRIOR_LOW"),
-    ]
+def parse_bars(raw: list, before: datetime, since: datetime | None = None) -> list[Bar]:
+    candles = {}
+    for row in raw:
+        at = timestamp(row[0])
+        if at >= before or since is not None and at < since:
+            continue
+        o, h, low, c = (number(value, minimum=0.01) for value in row[1:5])
+        volume = number(row[5], minimum=0) if len(row) > 5 else 0.0
+        if low > min(o, c) or h < max(o, c):
+            raise ScannerError("INVALID_CANDLE")
+        bar = Bar(at, o, h, low, c, volume)
+        if at in candles and candles[at] != bar:
+            raise ScannerError("CONFLICTING_CANDLES")
+        candles[at] = bar
+    return [candles[t] for t in sorted(candles)]
 
 
-def decision_close(opens: datetime, now: datetime) -> datetime:
-    # Candle timestamps are starts. Keep the provider close grace used by v141.
-    return opens + max(0, (now - timedelta(seconds=1) - opens) // THREE) * THREE
-
-
-def minutes_for(through: datetime) -> set[datetime]:
-    return {through - n * MINUTE for n in (3, 2, 1)}
-
-
-def wick_retest(bars: list[Candle], level: float, role: int, zone_width: float):
-    """Find a second approach separated by a retreat from the first wick."""
-    if len(bars) < 3:
+def read_quote(raw: dict | None, field: str, lo: datetime, hi: datetime) -> Reading | None:
+    try:
+        at = timestamp(raw["timestamp"])
+        price = number(raw[field], minimum=0.01)
+    except (TypeError, KeyError, ValueError, OverflowError):
         return None
-    current, previous = bars[-1], bars[-2]
-    rebound = current.high - previous.high if role > 0 else previous.low - current.low
-    if rebound <= 0:
-        return None
-    retreat = previous.low if role > 0 else previous.high
-    following = previous
-    for prior in reversed(bars[:-2]):
-        if following.start - prior.start != THREE or role * (prior.close - level) >= 0:
-            break
-        wick = prior.high if role > 0 else prior.low
-        if abs(wick - level) <= zone_width and role * (wick - retreat) >= zone_width:
-            return {"at": (prior.start + THREE).isoformat(), "extreme": wick}
-        retreat = min(retreat, prior.low) if role > 0 else max(retreat, prior.high)
-        following = prior
-    return None
+    return Reading(at, price) if lo <= at <= hi else None
 
 
-def directional_context(threes, through, context, signals):
-    """Qualify level tests against recent structure and detect independent range breaks."""
-    if (
-        not threes
-        or threes[-1].start + THREE != through
-        or context.get("through") != through.isoformat()
-        or "close" not in context
-    ):
-        return []
-    bar = threes[-1]
-    prev = threes[-4:-1]
-    if not prev:
-        context["regime"] = "OPENING"
-        return signals
-    if any(b.start + THREE != n.start for b, n in zip(prev, [*prev[1:], bar])):
-        context["regime"] = "DATA_GAP"
-        return []
-    # Three bars are the shortest window with two consecutive close-to-close
-    # moves. Overlapping highs and lows alone do not establish a trend.
-    high = max(b.high for b in prev)
-    low = min(b.low for b in prev)
-    changes = [b.close - a.close for a, b in zip(prev, prev[1:])]
-    bias = 0
-    if len(changes) == 2:
-        if min(changes) > 0:
-            bias = 1
-        elif max(changes) < 0:
-            bias = -1
-    breakout = 1 if bar.close > high else -1 if bar.close < low else 0
-    context["recent_structure"] = dict(
-        high=high, low=low, close_changes=changes, bias=bias, breakout=breakout
-    )
-    # Require a break of the most recent opposing bar on reversals. A
-    # continuation in balance needs a close outside the whole range.
-    balanced = len(prev) == 3 and not bias
-    inside_balance = balanced and not breakout
-    allowed = []
-    for signal in signals:
-        if inside_balance and signal["kind"] not in REVERSAL_KINDS:
-            continue
-        side = signal["side"]
-        if breakout and side != breakout:
-            continue
-        if signal["kind"] in REVERSAL_KINDS:
-            if side == bias:
-                continue
-            trigger = prev[-1].high if side > 0 else prev[-1].low
-            if side * (bar.close - trigger) <= 0:
-                # Early opening reversals can confirm at the live quote after
-                # a completed close through the prior candle body.
-                body = (
-                    max(prev[-1].open, prev[-1].close)
-                    if side > 0
-                    else min(prev[-1].open, prev[-1].close)
-                )
-                if len(prev) == 3 or side * (bar.close - body) <= 0:
-                    continue
-            signal = dict(signal, confirmation_level=trigger)
-        elif bias == -side and not breakout:
-            continue
-        allowed.append(signal)
-    if breakout:
-        # A break against an established trend needs a rejection or a
-        # subsequent continuation. Never relabel the first bounce.
-        if bias == -breakout:
-            allowed = [s for s in allowed if s["kind"] in REVERSAL_KINDS]
-        elif not any(s["side"] == breakout for s in allowed):
-            edge = high if breakout > 0 else low
-            allowed.append(
-                dict(
-                    id=f"{through.isoformat()}:{breakout}",
-                    at=through.isoformat(),
-                    side=breakout,
-                    scenario="CONTINUOUS_BULLISH" if breakout > 0 else "CONTINUOUS_BEARISH",
-                    kind="CONTINUATION",
-                    level=edge,
-                    level_label="RECENT_RANGE_BREAK",
-                    invalidation=bar.low if breakout > 0 else bar.high,
-                    structure_at=bar.start.isoformat(),
-                    close=bar.close,
-                    first_test=None,
-                    retest_extreme=bar.low if breakout > 0 else bar.high,
-                )
-            )
-    if inside_balance and not allowed:
-        context["regime"] = "SIDEWAYS"
-        return []
-    context["regime"] = (
-        allowed[0]["scenario"]
-        if allowed
-        else "BULLISH"
-        if bias > 0
-        else "BEARISH"
-        if bias < 0
-        else "UNCONFIRMED"
-    )
-    return allowed
+def compare(reading: Reading | None, baseline: Reading | None) -> bool:
+    return reading is not None and (baseline is None or reading.at >= baseline.at)
 
 
-def price_event(
-    bars: list[Candle], opens: datetime, through: datetime, mapping: dict | None
-) -> tuple[dict, dict | None]:
-    """Replay closed candles causally. Extremes describe trend; closes confirm level events."""
-    threes = [bar for bar in aggregate(bars, 3, opens) if bar.start + THREE <= through]
-    fixed = market_levels(mapping)
-    step = (mapping or {}).get("strike_step", 50.0)
-    zone_width = step / 2
-    fixed = list({(level.price, level.role): level for level in reversed(fixed)}.values())
-    intraday = []
-    tests = {}
-    defended = {}
-    flipped = set()
-    previous = before_previous = None
-    context = {"state": "COLLECTING_OPENING_BASELINE"}
-    bias = 0
-    for bar in threes:
-        at = bar.start + THREE
-        if bar.start != (previous.start + THREE if previous else opens):
-            tests.clear()
-            defended.clear()
-            flipped.clear()
-            intraday.clear()
-            before_previous = None
-            bias, previous = 0, bar
-            context = {"state": "DATA_GAP", "through": at.isoformat()}
-            continue
-        prior = (mapping or {}).get("prior")
-        previous_close = previous.close if previous else prior[4] if prior else None
-        high_break = bar.high > previous.high if previous else bool(prior and bar.high > prior[2])
-        low_break = bar.low < previous.low if previous else bool(prior and bar.low < prior[3])
-        if high_break and not low_break:
-            bias = 1
-        elif low_break and not high_break:
-            bias = -1
-        context = {
-            "state": (
-                "SIDEWAYS" if previous and high_break == low_break
-                else {1: "BULLISH", -1: "BEARISH", 0: "SIDEWAYS"}[bias]
-            ),
-            "trend_side": bias,
-            "level_zone_width": zone_width,
-            "through": at.isoformat(),
-            "higher_high": high_break,
-            "lower_low": low_break,
-            "previous_close": previous_close,
-            "open": bar.open,
-            "high": bar.high,
-            "low": bar.low,
-            "close": bar.close,
-            "tests": [],
-        }
-        moves, wick_moves = [], []
-        if previous_close is not None:
-            if before_previous is not None:
-                for role, extreme, left, right in (
-                    (1, previous.high, before_previous.high, bar.high),
-                    (-1, previous.low, before_previous.low, bar.low),
-                ):
-                    if role * (extreme - left) <= 0 or role * (extreme - right) <= 0:
-                        continue
-                    label = "RESISTANCE" if role > 0 else "SUPPORT"
-                    if any(((-1 if level in flipped else 1)
-                            * (1 if level.role == "RESISTANCE" else -1)) == role
-                           and abs(level.price - extreme) <= zone_width
-                           for level in (*fixed, *intraday)):
-                        continue
-                    level = Level(extreme, label, "CONFIRMED_INTRADAY_SWING")
-                    intraday.append(level)
-                    tests[(level, role)] = {
-                        "at": (previous.start + THREE).isoformat(), "extreme": extreme,
-                        "separated": False,
-                    }
-            for level in (*fixed, *intraday):
-                price = level.price
-                direction = 1 if level.role == "RESISTANCE" else -1
-                # A cleared resistance can become support, and vice versa.
-                role = -direction if level in flipped else direction
-                key = (level, role)
-                crossed = role * (previous_close - price) <= 0 < role * (bar.close - price)
-                extends = (role > 0 and high_break) or (role < 0 and low_break)
-                if crossed:
-                    tested = key in tests
-                    defended.pop(level, None)
-                    tests.pop(key, None)
-                    tests.pop((level, -role), None)
-                    if extends and (level in fixed or tested):
-                        stop = bar.low if role > 0 else bar.high
-                        if previous:
-                            stop = min(stop, previous.low) if role > 0 else max(stop, previous.high)
-                        moves.append((role, level, stop, "CONTINUATION", None))
-                    if level in flipped:
-                        flipped.remove(level)
-                    else:
-                        flipped.add(level)
-                    continue
-
-                extreme = bar.high if role > 0 else bar.low
-                near = abs(extreme - price) <= zone_width
-                rejected = near and role * (price - bar.close) > 0 and role * (extreme - bar.close) > 0
-                first = tests.get(key)
-                if not rejected:
-                    if first and not near and role * (price - extreme) > zone_width:
-                        first["separated"] = True
-                    continue
-                role_name = "RESISTANCE" if role > 0 else "SUPPORT"
-                context["tests"].append({
-                    "level": price, "role": role_name,
-                    "extreme": extreme, "at": at.isoformat(),
-                    "first_test": first["at"] if first else None,
-                })
-                # Require a distinct intervening swing away from the tested zone.
-                if first and first["separated"]:
-                    if level in intraday:
-                        defended[level] = {"level": price, "role": role_name,
-                                           "first_test": first["at"], "last_test": at.isoformat()}
-                    stop = max(first["extreme"], extreme) if role > 0 else min(first["extreme"], extreme)
-                    moves.append((-role, level, stop, "DOUBLE_REJECTION", first["at"]))
-                elif first is None or (
-                    not first["separated"] and role * (extreme - first["extreme"]) > 0
-                ):
-                    tests[key] = {
-                        "at": at.isoformat(),
-                        "extreme": extreme, "separated": False,
-                    }
-                if at == through and not (first and first["separated"]):
-                    wick_first = wick_retest(threes, price, role, zone_width)
-                    if wick_first:
-                        stop = max(wick_first["extreme"], extreme) if role > 0 else min(
-                            wick_first["extreme"], extreme)
-                        move = (-role, level, stop, "WICK_RETEST", wick_first["at"])
-                        if not any(other[0] == -role and other[1].price == price
-                                   for other in wick_moves):
-                            wick_moves.append(move)
-        reversals = [move for move in moves if move[3] == "DOUBLE_REJECTION"]
-        continuations = [move for move in moves if move[3] == "CONTINUATION"]
-        signals = []
-        for collection in (reversals, continuations, wick_moves):
-            sides = {move[0] for move in collection}
-            if len(sides) > 1:
-                context["conflicting_level_events"] = True
-            for side, level, stop, kind, first_test in sorted(
-                collection, key=lambda move: side_key(move, bar.close), reverse=True,
-            ):
-                if side * (bar.close - stop) <= 0:
-                    continue
-                if kind in REVERSAL_KINDS:
-                    scenario = "BEARISH_TO_BULLISH" if side > 0 else "BULLISH_TO_BEARISH"
-                else:
-                    scenario = "CONTINUOUS_BULLISH" if side > 0 else "CONTINUOUS_BEARISH"
-                signals.append({
-                    "id": f"{at.isoformat()}:{side}", "at": at.isoformat(), "side": side,
-                    "scenario": scenario, "kind": kind, "level": level.price, "level_label": level.label,
-                    "close": bar.close, "invalidation": stop, "first_test": first_test,
-                    "structure_at": first_test or (previous.start if previous else bar.start).isoformat(),
-                    "retest_extreme": bar.low if side > 0 else bar.high,
-                })
-        context["price_candidates"] = signals
-        context["defended_intraday"] = list(defended.values())
-        before_previous = previous
-        previous = bar
-    raw = context.get("price_candidates", [])
-    candidates = directional_context(threes, through, context, raw)
-    context["price_candidates"] = candidates
-    if context.get("regime") == "SIDEWAYS":
-        context.update(state="SIDEWAYS", trend_side=0)
-    context["level_events_seen"] = len(raw)
-    context["conflicting_level_events"] = len({s["side"] for s in candidates}) > 1
-    return context, candidates[0] if candidates else None
+def candles3(minutes: list[Bar], opens: datetime) -> list[Bar]:
+    groups = {}
+    for bar in minutes:
+        offset = (bar.start - opens) // INTERVAL
+        groups.setdefault(opens + offset * INTERVAL, []).append(bar)
+    return [
+        Bar(start, group[0].open, max(b.high for b in group), min(b.low for b in group),
+            group[-1].close, sum(b.volume for b in group))
+        for start, group in groups.items()
+        if [bar.start for bar in group] == [start + i * MINUTE for i in range(3)]
+    ]
 
 
-def side_key(move: tuple, close: float) -> float:
-    side, level, _, kind, _ = move
-    return -abs(level.price - close) if kind == "DOUBLE_REJECTION" else side * level.price
+def directional_prices(side: int, a: float, b: float) -> bool:
+    return side * (a - b) > 0
 
 
-OI_WING = 3
-OI_WINDOW_SIZE = 2 * OI_WING + 1
+def nearest(grid: list[float], spot: float) -> float:
+    return min(grid, key=lambda k: (abs(k - spot), k))
 
 
-def option_window(grid: list[float], spot: float, *, wing: int = OI_WING) -> list[float]:
-    """Listed strikes around the nearest ATM. Preserve the existing tie break."""
+def option_window(grid: list[float], spot: float, step: float) -> list[float]:
     if not grid or not grid[0] <= spot <= grid[-1]:
         return []
-    atm = atm_index(grid, spot)
-    return grid[max(0, atm - wing) : atm + wing + 1]
+    center = grid.index(nearest(grid, spot))
+    if center < 3:
+        return []
+    wing = grid[center - 3 : center + 4]
+    if len(wing) != 7 or any(b - a != step for a, b in zip(wing, wing[1:])):
+        return []
+    return wing
 
 
-def oi_sample(chain: list[dict], expiry: str, now: datetime, source="UPSTOX") -> dict:
-    legs = {
-        f'{float(row["strike"])}:{row["side"]}': [row["instrument_key"], int(row["oi"])]
-        for row in chain
-        if row["expiry"] == expiry and row["oi"] is not None
-    }
-    return {
-        "received_at": now.isoformat(), "expiry": expiry, "legs": legs, "source": source,
-        "premiums": {f'{float(row["strike"])}:{row["side"]}': row["ltp"]
-                     for row in chain if row["expiry"] == expiry and row.get("ltp") is not None},
-        "quotes": {
-            f'{float(row["strike"])}:{row["side"]}': {
-                **row
-            }
-            for row in chain if row["expiry"] == expiry
-        },
-    }
+def itm(wing: list[float], side: int) -> tuple[float, float]:
+    return wing[3 - side], wing[3 - 2 * side]
 
 
-def day_state(day: date) -> dict:
-    return {
-        "day": day.isoformat(),
-        "map": None,
-        "map_attempt": None,
-        "minutes": [],
-        "samples": [],
-        "last_signal": None,
-        "consumed": [],
-        "session": None,
-        "last_v144_setup": None,
-        "last_v144_exit": None,
-        "setup_watches": {},
-    }
+@dataclass(frozen=True)
+class Option:
+    key: str
+    strike: float
+    leg: str
+    lot: int
+    oi: float | None
+    last: float | None
+    bid: float | None
+    ask: float | None
+    volume: float | None
+    iv: float | None
+    delta: float | None
+    gamma: float | None
+    theta: float | None
 
-
-def new_state(day: date) -> dict:
-    return {"version": STATE_VERSION, "position": None, "outbox": [], **day_state(day)}
-
-
-def roll_state(state: dict, day: date):
-    if state["day"] != day.isoformat():
-        state.pop("last_strategy_exit",None)
-        state.pop("last_entry_slot",None)
-        state.pop("last_exit_slot",None)
-        state.pop("direction_exits",None)
-        state.update(day_state(day))
-        state["outbox"] = [
-            event
-            for event in state["outbox"]
-            if event["status"] not in ("SENT", "EXPIRED")
-        ]
-
-
-def event_id(
-    state: dict, kind: str, reason: str, position: dict, now: datetime, *, revision=None, **info
-) -> str:
-    key = f'{kind}:{position["id"]}'
-    if revision is not None:
-        key += f":{revision}"
-    digest = sha256(key.encode()).hexdigest()[:24]
-    if not any(row["id"] == digest for row in state["outbox"]):
-        state["outbox"].append(
-            {
-                "id": digest,
-                "kind": kind,
-                "created_at": now.isoformat(),
-                "status": "PENDING",
-                "position": copy.deepcopy(position),
-                "reason": reason,
-                **info,
-            }
+    @classmethod
+    def read(cls, row: dict) -> Option:
+        key, leg = row["instrument_key"], row["side"]
+        lot = number(row["lot_size"], minimum=1)
+        if not isinstance(key, str) or not key or leg not in LEGS or not lot.is_integer():
+            raise ScannerError("INVALID_CONTRACT")
+        return cls(
+            key, number(row["strike"], minimum=0.01), leg, int(lot),
+            optional(row.get("oi"), minimum=0), optional(row.get("ltp"), minimum=0.01),
+            optional(row.get("bid"), minimum=0.01), optional(row.get("ask"), minimum=0.01),
+            optional(row.get("volume"), minimum=0), optional(row.get("iv"), minimum=0),
+            optional(row.get("delta")), optional(row.get("gamma")), optional(row.get("theta")),
         )
-    return digest
 
 
-def close_position(state: dict, now: datetime, reason: str, **info) -> dict:
-    position = state["position"]
-    if position.get("strategy")==147:
-        state.setdefault("direction_exits",{})[str(position["side"])]=now.isoformat()
-        state["last_strategy_exit"]={"side":position["side"],"at":now.isoformat()}
-    identity = event_id(state, "EXIT", reason, position, now, **info)
-    state["position"] = None
-    if position.get("v144_plan"):
-        state["last_v144_exit"] = {"side": position["side"], "at": now.isoformat()}
-    return {
-        "action": "EXIT",
-        "reason": reason,
-        "position_id": position["id"],
-        "alert_id": identity,
-        **info,
-    }
+@dataclass(frozen=True)
+class Chain:
+    at: datetime
+    source: str
+    expiry: str
+    legs: dict[tuple[float, str], Option]
+
+    @classmethod
+    def read(cls, record: dict) -> Chain:
+        legs = {}
+        for item in record["rows"]:
+            row = dict(zip(record["columns"], item, strict=True)) if isinstance(item, list) else item
+            option = Option.read(row)
+            identity = (option.strike, option.leg)
+            if identity in legs:
+                raise ScannerError("DUPLICATE_CHAIN_LEG")
+            legs[identity] = option
+        expiry = date.fromisoformat(record["expiry"]).isoformat()
+        return cls(timestamp(record["received_at"]), record["source"], expiry, legs)
+
+    @property
+    def grid(self) -> list[float]:
+        calls = {strike for strike, leg in self.legs if leg == "CE"}
+        puts = {strike for strike, leg in self.legs if leg == "PE"}
+        return sorted(calls & puts)
 
 
-def event_option_quote(reading, side, earliest=None):
-    if reading is None or (earliest is not None and reading[1] < earliest):
-        return None
-    value, observed = reading
-    return {"price": value, "at": observed.isoformat(), "side": side}
+@dataclass(frozen=True)
+class LegMove:
+    now: Option
+    before: Option
+
+    @property
+    def oi_change(self) -> float:
+        return (self.now.oi - self.before.oi) / self.before.oi
+
+    @property
+    def premium_change(self) -> float:
+        return self.now.last - self.before.last
+
+    @property
+    def writing(self) -> bool:
+        return self.oi_change > 0 and self.premium_change < 0
 
 
-def manage_legacy_position(
-    state: dict,
-    bars: list[Candle],
-    spot: float | None,
-    now: datetime,
-    deadline: datetime,
-    opens: datetime,
+@dataclass(frozen=True)
+class Strike:
+    call: LegMove
+    put: LegMove
+
+    @property
+    def price(self) -> float:
+        return self.call.now.strike
+
+    @property
+    def dominance(self) -> float:
+        c, p = self.call.now.oi, self.put.now.oi
+        return (p - c) / (p + c)
+
+    def legs(self, side: int) -> tuple[LegMove, LegMove]:
+        return (self.call, self.put) if side == 1 else (self.put, self.call)
+
+    def fresh_support(self, side: int) -> float:
+        own, other = self.legs(side)
+        if other.writing and own.premium_change > 0:
+            # Rising premium with rising OI on the bought leg alongside
+            # writing on the other leg is participation on both legs.
+            return other.oi_change + max(0.0, own.oi_change)
+        return other.oi_change - own.oi_change
+
+
+def movements(now: Chain, before: Chain, window: list[float]) -> list[Strike]:
+    output = []
+    for strike in window:
+        moves = []
+        for leg in LEGS:
+            key = (strike, leg)
+            a, b = now.legs.get(key), before.legs.get(key)
+            if not a or not b or a.key != b.key or not all((a.oi, b.oi, a.last, b.last)):
+                raise ScannerError("UNMATCHED_OI_OR_PREMIUM")
+            moves.append(LegMove(a, b))
+        output.append(Strike(*moves))
+    return output
+
+
+def support_floor(rows: list[Strike], past: list[Chain], strike: float, side: int) -> float:
+    recorded = []
+    for chain in past:
+        c, p = (chain.legs.get((strike, leg)) for leg in LEGS)
+        if c and p and c.oi and p.oi:
+            recorded.append(side * (p.oi - c.oi) / (p.oi + c.oi))
+    local = median(abs(row.dominance) for row in rows)
+    return max(0.0, min(median(recorded), local)) if recorded else local
+
+
+@dataclass(frozen=True)
+class Setup:
+    side: int
+    trigger: float
+    invalidation: float
+    origin: datetime
+    kind: str
+
+
+def overlap_range(bars: list[Bar]) -> tuple[float, float, datetime]:
+    """Retain an overlapping price range until spot leaves it."""
+    anchor = bars[-1]
+    band = [anchor]
+    for bar in reversed(bars[:-1]):
+        if bar.start + INTERVAL != band[-1].start or bar.high < anchor.low or bar.low > anchor.high:
+            break
+        band.append(bar)
+    return min(b.low for b in band), max(b.high for b in band), band[-1].start
+
+
+def opening_references(mapping: dict) -> dict[float, tuple[dict, ...]]:
+    levels: dict[float, list[dict]] = {}
+    for item in (*mapping["levels"], *mapping.get("nearby_levels", ())):
+        price = number(item["price"], minimum=0.01)
+        entries = levels.setdefault(price, [])
+        if all(entry["role"] != item["role"] for entry in entries):
+            entries.append(item)
+    return {price: tuple(entries) for price, entries in levels.items()}
+
+
+def opening_band(mapping: dict) -> tuple[float, float]:
+    """Use the closing-OI levels nearest the previous session's spot."""
+    close = float(mapping["prior"][4])
+    nearby = mapping.get("nearby_levels", ())
+    mapped = mapping["levels"]
+    supports = [float(r["price"]) for r in nearby if r["role"] == "SUPPORT" and r["price"] < close]
+    resistances = [float(r["price"]) for r in nearby if r["role"] == "RESISTANCE" and r["price"] > close]
+    lower = min(supports) if supports else max(
+        (float(r["price"]) for r in mapped if r["role"] == "SUPPORT" and r["price"] < close),
+        default=close,
+    )
+    upper = max(resistances) if resistances else min(
+        (float(r["price"]) for r in mapped if r["role"] == "RESISTANCE" and r["price"] > close),
+        default=close,
+    )
+    return lower, upper
+
+
+def opening_context(
+    mapping: dict, bars: list[Bar], opens: datetime, through: datetime, spot: float | None,
+    evidence: list[Strike] | None = None,
 ) -> dict:
-    position = state["position"]
-    if not position:
-        return {"action": "NONE"}
-    opened = timestamp(position["opened_at"])
-    if opened.date() < now.date() or now >= deadline:
-        return close_position(state, now, "SESSION_EXIT", spot=spot)
-    side, target = position["side"], position["target"]
-    target2 = position.get("target2")
-
-    def observe_targets(price, **info):
-        if target2 is None:
-            if target is not None and side * (price - target) >= 0:
-                return close_position(state, now, "FIRST_OBJECTIVE", spot=price, **info)
-            return None
-        if not position.get("target1_hit") and side * (price - target) >= 0:
-            position["target1_hit"] = True
-            event_id(state, "T1", "FIRST_OBJECTIVE", position, now, spot=price, **info)
-        if not position.get("target2_hit") and side * (price - target2) >= 0:
-            position["target2_hit"] = True
-            extension = position.get("extension")
-            if extension is not None:
-                # Once T2 is reached, the T1 level protects the continuation leg.
-                position["stop"] = max((position["stop"], target), key=lambda p: side * p)
-            event_id(state, "T2", "SECOND_OBJECTIVE", position, now, spot=price, **info)
-            if extension is None:
-                return close_position(state, now, "SECOND_OBJECTIVE", spot=price, **info)
-        extension = position.get("extension")
-        if extension is not None and side * (price - extension) >= 0:
-            return close_position(state, now, "CONTINUATION_OBJECTIVE", spot=price, **info)
-        return None
-    through = timestamp(position["monitored_through"])
-    failed = {
-        bar.start + THREE: bar.close
-        for bar in aggregate(bars, 3, opens)
-        if bar.start + THREE > opened and side * (bar.close - position["level"]) <= 0
-    }
-    for bar in bars:
-        if bar.start < through:
-            continue
-        if bar.start > through:
-            break
-        adverse, favorable = (bar.low, bar.high) if side == 1 else (bar.high, bar.low)
-        at = bar.start + MINUTE
-        # If both prices occur within an OHLC bar their order is unknown.
-        if side * (adverse - position["stop"]) <= 0:
-            return close_position(
-                state, now, "STRUCTURAL_STOP", spot=adverse, candle_at=at.isoformat()
-            )
-        exit_at_target = observe_targets(favorable, candle_at=at.isoformat())
-        if exit_at_target:
-            return exit_at_target
-        if at in failed:
-            return close_position(
-                state, now, "FAILED_BREAK", spot=failed[at], candle_at=at.isoformat()
-            )
-        through = at
-        position["monitored_through"] = at.isoformat()
-    if spot is not None:
-        if side * (spot - position["stop"]) <= 0:
-            return close_position(state, now, "STRUCTURAL_STOP", spot=spot)
-        exit_at_target = observe_targets(spot)
-        if exit_at_target:
-            return exit_at_target
-    gap = bool(bars and through <= bars[-1].start)
-    return {
-        "action": "HOLD",
-        "position_id": position["id"],
-        "candle_gap": gap,
-        "index_quote_available": spot is not None,
-        "target1_hit": position.get("target1_hit", False),
-        "target2_hit": position.get("target2_hit", False),
-    }
-
-
-def update_prices(
-    state: dict,
-    api: MarketData,
-    opens: datetime,
-    closes: datetime,
-    through: datetime,
-    clock: Callable,
-    errors: dict,
-) -> list[Candle]:
-    rows = {timestamp(row[0]): row for row in state["minutes"]}
-    for attempt in range(2):
-        try:
-            response = api.candles()
-            for bar in parse_candles(response, clock()):
-                if opens <= bar.start < closes:
-                    rows[bar.start] = serialize_bar(bar)
-        except FEED_ERRORS as exc:
-            errors["candles"] = str(exc)
-        else:
-            errors.pop("candles", None)
-        if through <= opens or minutes_for(through) <= rows.keys():
-            break
-        if attempt == 0:
-            time.sleep(1)
-    state["minutes"] = [rows[at] for at in sorted(rows)]
-    return parse_candles(state["minutes"], clock()) if rows else []
-
-
-TARGET_RADIUS = 10.0
-ENTRY_RR = 1.05
-INITIAL_SPOT_RISK = 25.0
-RUNNER_PREMIUM_RISK = 12.0
-
-
-def quote_value(row, field, lower, now):
-    """Use the provider timestamp; freshness belongs to this scan's data window."""
-    if not row:
-        return None
-    try:
-        at = timestamp(row["timestamp"])
-        value = read_number(row[field], field, positive=True)
-    except (KeyError, ScannerError, ValueError, TypeError):
-        return None
-    return (value, at) if lower <= at <= now else None
-
-
-def compare_chain(current, previous, strikes):
-    result = {}
-    if not previous or not current or previous["expiry"] != current["expiry"]:
-        return result
-    if previous.get("source", "UPSTOX") != current.get("source", "UPSTOX"):
-        return result
-    for strike in strikes:
-        row = {}
-        for leg in ("CE", "PE"):
-            key = f"{float(strike)}:{leg}"
-            old = previous["legs"].get(key)
-            new = current["legs"].get(key)
-            if old and new and old[0] == new[0] and old[1] > 0:
-                row[leg] = 100 * (new[1] - old[1]) / old[1]
-        result[strike] = row
-    return result
-
-
-def strike_oi_evidence(strike, current, previous, changes, earlier):
-    """Premium and OI movement can suggest a flow, without identifying the trader."""
-    volumes, premium_flow = {}, {}
-    for leg in ("CE", "PE"):
-        key = f"{strike:.1f}:{leg}"
-        current_row = current.get("legs", {}).get(key)
-        volumes[leg] = current_row[1] if current_row else None
-        now_price = current.get("premiums", {}).get(key)
-        old_price = (previous or {}).get("premiums", {}).get(key)
-        change = changes.get(strike, {}).get(leg)
-        if now_price is None or old_price is None or change is None:
-            continue
-        price_change = now_price - old_price
-        if change > 0 and price_change:
-            flow = "BUYING_BUILDUP" if price_change > 0 else "WRITING_BUILDUP"
-        elif change < 0 and price_change:
-            flow = "WRITING_UNWIND" if price_change > 0 else "BUYING_UNWIND"
-        else:
-            flow = None
-        direction = "RISING" if price_change > 0 else "FALLING" if price_change < 0 else "UNCHANGED"
-        quote = current.get("quotes", {}).get(key, {})
-        bid, ask = quote.get("bid"), quote.get("ask")
-        within_spread = (
-            0 < bid <= ask and bid <= old_price <= ask and bid <= now_price <= ask
-            if bid is not None and ask is not None else None
-        )
-        premium_flow[leg] = {
-            "inference": flow,
-            "premium_change": price_change,
-            "previous_premium": old_price,
-            "premium": now_price,
-            "premium_direction": direction,
-            "within_quoted_spread": within_spread,
-        }
-    call, put = volumes["CE"], volumes["PE"]
-    dominant = None
-    if call is not None and put is not None:
-        dominant = "CE" if call > put else "PE" if put > call else "BALANCED"
-    return {"strike": strike, "change_pct": changes.get(strike, {}),
-            "prior_change_pct": earlier.get(strike, {}), "oi": volumes,
-            "dominant_oi": dominant, "indicative_premium_flow": premium_flow}
-
-
-def snapshot_in_slot(sample, slot):
-    return slot <= timestamp(sample["received_at"]) < slot + THREE
-
-
-def chain_at(samples, slot, expiry, source):
-    return next(
-        (s for s in reversed(samples) if s["expiry"] == expiry
-         and s.get("source", "UPSTOX") == source
-         and snapshot_in_slot(s, slot)),
-        None,
-    )
-
-
-def eligible_target(position, at):
-    if not position.get("target1_hit"):
-        return position["target"]
-    active_at = position.get("target2_active_at")
-    return position.get("target2") if active_at and at >= timestamp(active_at) else None
-
-
-def observe_spot(bar, position):
-    side = position["side"]
-    target = eligible_target(position, bar.start)
-    extreme = bar.high if side > 0 else bar.low
-    stop_active = position.get("premium_stop") is None
-    adverse = bar.low if side > 0 else bar.high
-    hit_target = target is not None and side * (extreme - target) >= -TARGET_RADIUS
-    hit_stop = stop_active and side * (adverse - position["stop"]) <= 0
-    return extreme if hit_target else None, adverse if hit_stop else None
-
-
-def raise_runner_stop(position, bid, observed):
-    stop = position["premium_stop"]
-    peak = position.get("premium_high", stop + RUNNER_PREMIUM_RISK)
-    if bid <= peak:
-        return None
-    position.update(premium_high=bid, premium_high_at=observed.isoformat(),
-                    premium_stop=max(stop, round(bid - RUNNER_PREMIUM_RISK, 2)))
-    if position["premium_stop"] > stop:
-        return {"previous_stop": stop, "stop": position["premium_stop"],
-                "high_bid": bid, "observed_at": observed.isoformat()}
-    return None
-
-
-def restore_runner_peak(position, log_path, now):
-    """Initialize a pre-trail position from fresh bids already saved in the audit."""
-    if (not position or not position.get("v144_plan") or position.get("premium_stop") is None
-            or position.get("premium_anchor") is None or not position.get("premium_anchor_at")
-            or "premium_high" in position):
-        return None
-    anchor_at = timestamp(position["premium_anchor_at"])
-    if anchor_at.date() != now.date():
-        return None
-    position["premium_high"] = max(position["premium_anchor"], position["premium_stop"] + RUNNER_PREMIUM_RISK)
-    if position["premium_high"] == position["premium_anchor"]:
-        position["premium_high_at"] = anchor_at.isoformat()
-    latest = (anchor_at, position["premium_anchor"])
-    change = None
-    try:
-        with log_path.open(encoding="utf-8") as audit:
-            for line in audit:
-                try:
-                    frame = json.loads(line)
-                    action = frame.get("position_action") or {}
-                    stop = frame.get("runner_stop") or {}
-                    if action.get("position_id") != position["id"] or stop.get("anchor_at") != (
-                            position["premium_anchor_at"]):
-                        continue
-                    observed = timestamp(stop["bid_at"])
-                    if not anchor_at <= observed <= now:
-                        continue
-                    bid = read_number(stop["observed_bid"], "audited option bid", positive=True)
-                except FEED_ERRORS:
-                    continue
-                if observed <= latest[0]:
-                    continue
-                latest = (observed, bid)
-                raised = raise_runner_stop(position, bid, observed)
-                if raised:
-                    change = raised
-    except OSError:
-        pass
-    position.update(premium_last_bid_at=latest[0].isoformat(), premium_last_bid=latest[1])
-    return change
-
-
-def manage_live_position(state, bars, spot_reading, bid_reading, now, deadline, opens, cutoff_bid=None):
-    position = state["position"]
-    if not position:
-        return {"action": "NONE"}
-    spot = spot_reading[0] if spot_reading else None
-    if not position.get("v144_plan"):
-        return manage_legacy_position(state, bars, spot, now, deadline, opens)
-    cutoff = timestamp(position["opened_at"]).date() < now.date() or now >= deadline
-    side = position["side"]
-    cursor = timestamp(position["monitored_through"])
-    pending_at_start = position.get("pending_interval")
-    anchor_at = position.get("premium_anchor_at")
-    if bid_reading and anchor_at and bid_reading[1] < timestamp(anchor_at):
-        bid_reading = None
-    last_bid_at = position.get("premium_last_bid_at")
-    if bid_reading and last_bid_at and bid_reading[1] <= timestamp(last_bid_at):
-        bid_reading = None
-    new_t1 = None
-    spot_stop_reanchor = None
-
-    def publish_t1():
-        nonlocal new_t1
-        if new_t1:
-            value, at = new_t1
-            event_id(state, "T1", "T1_TRIM_50_PERCENT", position, now,
-                     spot=value, observed_at=at.isoformat(),
-                     option_quote=event_option_quote(bid_reading, "BID", at))
-            new_t1 = None
-
-    def finish(reason, event_spot, **details):
-        publish_t1()
-        if "option_quote" not in details:
-            at = timestamp(details.get("observed_at", now.isoformat()))
-            reading = cutoff_bid if reason.startswith("SESSION_EXIT") else bid_reading
-            if "PREMIUM_STOP" in reason and (not reading or reading[1] != at):
-                reading = None
-            details["option_quote"] = event_option_quote(reading, "BID", at)
-        outcome = close_position(state, now, reason, spot=event_spot, **details)
-        if spot_stop_reanchor is not None:
-            outcome["spot_stop_reanchor"] = spot_stop_reanchor
-        return outcome
-
-    def anchor(not_before):
-        if bid_reading and bid_reading[1] >= not_before and position.get("premium_stop") is None:
-            bid, at = bid_reading
-            position.update(premium_anchor=bid, premium_anchor_at=at.isoformat(),
-                            premium_high=bid, premium_high_at=at.isoformat(),
-                            premium_last_bid_at=at.isoformat(), premium_last_bid=bid,
-                            premium_stop=round(bid - RUNNER_PREMIUM_RISK, 2))
-
-    def trail():
-        stop = position.get("premium_stop")
-        if stop is None or bid_reading is None or bid_reading[0] <= stop:
-            return None
-        bid, at = bid_reading
-        position.update(premium_last_bid_at=at.isoformat(), premium_last_bid=bid)
-        return raise_runner_stop(position, bid, at)
-
-    def target_hit(value, at):
-        nonlocal new_t1
-        if position.get("target1_hit"):
-            return finish("T2_REACHED", value, observed_at=at.isoformat())
-        position.update(target1_hit=True, fraction=0.5, target1_observed_at=at.isoformat())
-        position.pop("spot_stop_anchor_due", None)
-        new_t1 = value, at
-        return None
-
-    def record_proposed_touch(value, at):
-        target = position.get("target2")
-        if (position.get("target1_hit") and target is not None
-                and eligible_target(position, at) is None
-                and side * (value - target) >= -TARGET_RADIUS):
-            position.setdefault("proposed_t2_touch", {"spot": value, "observed_at": at.isoformat(),
-                                                      "target": target})
-
-    def unresolved(pending):
-        boundary = timestamp(pending["start"]) + MINUTE
-        if pending is pending_at_start and position.get("premium_stop") is not None:
-            if (bid_reading and bid_reading[1] >= boundary
-                    and bid_reading[0] <= position["premium_stop"]):
-                related_spot = spot_reading if spot_reading and spot_reading[1] >= boundary else None
-                return finish("LATER_VERIFIED_PREMIUM_STOP", related_spot[0] if related_spot else None,
-                              spot_observed_at=related_spot[1].isoformat() if related_spot else None,
-                              observed_at=bid_reading[1].isoformat(), pending_interval=pending)
-        elif pending is pending_at_start:
-            for later in bars:
-                if later.start < boundary or later.start + MINUTE > min(now, deadline):
-                    continue
-                adverse = later.low if side > 0 else later.high
-                if side * (adverse - position["stop"]) <= 0:
-                    return finish("LATER_VERIFIED_SPOT_STOP", adverse,
-                                  observed_at=(later.start + MINUTE).isoformat(),
-                                  pending_interval=pending)
-            if (spot_reading and boundary <= spot_reading[1] <= deadline
-                    and side * (spot - position["stop"]) <= 0):
-                return finish("LATER_VERIFIED_SPOT_STOP", spot,
-                              observed_at=spot_reading[1].isoformat(), pending_interval=pending)
-        if cutoff:
-            return finish("SESSION_EXIT_UNRESOLVED_INTERVAL", spot, pending_interval=pending)
-        publish_t1()
-        return {"action": "UNRESOLVED", **pending, "premium_stop_trail": trail()}
-
-    # Re-read an unresolved minute on subsequent scans. A later spot or bid
-    # does not establish the ordering of events inside that earlier minute.
-    for bar in bars:
-        if bar.start < cursor:
-            continue
-        if bar.start > cursor:
-            break
-        end = bar.start + MINUTE
-        if end > deadline:
-            break
-        hit, stopped = observe_spot(bar, position)
-        bid_has_stopped = (
-            position.get("premium_stop") is not None and bid_reading is not None
-            and bid_reading[0] <= position["premium_stop"]
-        )
-        if bid_has_stopped and bid_reading[1] < bar.start and not position.get("pending_interval"):
-            return finish("PREMIUM_STOP", spot, observed_at=bid_reading[1].isoformat())
-        observed_bid_stop = bid_has_stopped and bar.start <= bid_reading[1] < end
-        if hit is not None and (stopped is not None or observed_bid_stop):
-            pending = position.setdefault("pending_interval", {
-                "start": bar.start.isoformat(), "reason": "TARGET_AND_STOP_ORDER_UNVERIFIED",
-            })
-            if observed_bid_stop:
-                pending["premium_stop_at"] = bid_reading[1].isoformat()
-                pending["premium_stop_quote"] = event_option_quote(bid_reading, "BID")
-                if spot_reading and spot_reading[1].replace(second=0, microsecond=0) == bar.start:
-                    pending["spot_at_bid"] = spot
-            return unresolved(pending)
-        if position.get("pending_interval"):
-            # A refreshed prior candle can remove an apparent touch. Keep a
-            # timestamped bid observation from the original scan across retries.
-            pending = position["pending_interval"]
-            observed_stop = pending.get("premium_stop_at")
-            if observed_stop and hit is not None:
-                return unresolved(pending)
-            position.pop("pending_interval")
-            if observed_stop:
-                return finish("PREMIUM_STOP", pending.get("spot_at_bid"), observed_at=observed_stop,
-                              option_quote=pending.get("premium_stop_quote"))
-        if stopped is not None:
-            return finish("SPOT_STOP", stopped, observed_at=end.isoformat())
-        if observed_bid_stop:
-            return finish("PREMIUM_STOP", spot, observed_at=bid_reading[1].isoformat())
-        if hit is not None:
-            outcome = target_hit(hit, end)
-            if outcome:
-                return outcome
-        record_proposed_touch(bar.high if side > 0 else bar.low, end)
-        due = position.get("spot_stop_anchor_due")
-        if due is not None and end == timestamp(due):
-            old_stop = position["stop"]
-            candidate = round(bar.close - side * INITIAL_SPOT_RISK, 2)
-            tightens = side * (candidate - old_stop) > 0
-            position.update(stop=candidate if tightens else old_stop,
-                            spot_stop_anchor=bar.close, spot_stop_anchor_at=end.isoformat())
-            position.pop("spot_stop_anchor_due")
-            status = "UNCHANGED"
-            if tightens:
-                status = "TIGHTENED"
-            elif candidate != old_stop:
-                status = "MAXIMUM_INITIAL_RISK"
-            spot_stop_reanchor = {"previous_stop": old_stop, "candidate_stop": candidate,
-                                  "stop": position["stop"], "status": status,
-                                  "nifty_close": bar.close, "at": end.isoformat()}
-            if tightens:
-                alert = event_id(state, "SL_REVISED", "SPOT_SL_TIGHTENED", position, now,
-                                 spot=bar.close, observed_at=end.isoformat(),
-                                 spot_stop_adjustment=dict(spot_stop_reanchor),
-                                 option_quote=event_option_quote(bid_reading, "BID", end))
-                spot_stop_reanchor["alert_id"] = alert
-        cursor = end
-        position["monitored_through"] = end.isoformat()
-
-    if position.get("pending_interval"):
-        return unresolved(position["pending_interval"])
-    baseline = position.get("target1_observed_at")
-    if baseline:
-        anchor(timestamp(baseline))
-    premium_stop = position.get("premium_stop")
-    bid_stop = premium_stop is not None and bid_reading and bid_reading[0] <= premium_stop
-    if spot_reading and spot_reading[1] >= timestamp(position["opened_at"]):
-        value, at = spot_reading
-        if premium_stop is None and side * (value - position["stop"]) <= 0:
-            return finish("SPOT_STOP", value, observed_at=at.isoformat())
-        target = eligible_target(position, at)
-        if target is not None and side * (value - target) >= -TARGET_RADIUS:
-            # These are point observations, so compare their actual timestamps.
-            if bid_stop and bid_reading[1] < at:
-                return finish("PREMIUM_STOP", None, observed_at=bid_reading[1].isoformat())
-            if bid_stop and bid_reading[1] == at:
-                position["pending_interval"] = {
-                    "start": at.replace(second=0, microsecond=0).isoformat(),
-                    "premium_stop_at": at.isoformat(), "spot_at_bid": value,
-                    "premium_stop_quote": event_option_quote(bid_reading, "BID"),
-                    "reason": "TARGET_AND_STOP_ORDER_UNVERIFIED",
-                }
-                return unresolved(position["pending_interval"])
-            outcome = target_hit(value, at)
-            if outcome:
-                return outcome
-            anchor(at)
-        record_proposed_touch(value, at)
-    if bid_stop:
-        return finish("PREMIUM_STOP", spot, observed_at=bid_reading[1].isoformat())
-    if cutoff:
-        observed = max(deadline, spot_reading[1]) if spot_reading else now
-        return finish("SESSION_EXIT", spot, observed_at=observed.isoformat())
-    stop_trail = trail()
-    publish_t1()
-    return {"action": "HOLD", "position_id": position["id"], "fraction": position["fraction"],
-            "premium_stop_trail": stop_trail,
-            "spot_stop_reanchor": spot_stop_reanchor,
-            "spot_stop_anchor_pending": "spot_stop_anchor_due" in position,
-            "premium_stop_pending": bool(position.get("target1_hit") and position.get("premium_stop") is None),
-            "proposed_t2_touch": position.get("proposed_t2_touch")}
-
-
-def audit_runner_stop(position, bid_reading):
-    """Record the price and timestamp used to judge the active stop."""
-    if not position or not position.get("v144_plan") or not position.get("target1_hit"):
-        return None
-    stop = position.get("premium_stop")
-    anchor_at = position.get("premium_anchor_at")
-    if bid_reading and anchor_at and bid_reading[1] < timestamp(anchor_at):
-        bid_reading = None
-    last_bid_at = position.get("premium_last_bid_at")
-    if bid_reading and last_bid_at:
-        last_at = timestamp(last_bid_at)
-        if bid_reading[1] < last_at or (bid_reading[1] == last_at
-                                        and bid_reading[0] != position.get("premium_last_bid")):
-            bid_reading = None
-    if stop is None:
-        status = "AWAITING_T1_ANCHOR"
-    elif bid_reading is None:
-        status = "FRESH_BID_UNAVAILABLE"
-    else:
-        status = "AT_OR_BELOW_STOP" if bid_reading[0] <= stop else "ABOVE_STOP"
-    return {
-        "status": status,
-        "t1_at": position.get("target1_observed_at"),
-        "anchor_at": anchor_at,
-        "highest_bid": position.get("premium_high", position.get("premium_anchor")),
-        "highest_bid_at": position.get("premium_high_at", anchor_at),
-        "active_premium_sl": stop,
-        "active_spot_sl": position["stop"] if stop is None else None,
-        "observed_bid": bid_reading[0] if bid_reading else None,
-        "bid_at": bid_reading[1].isoformat() if bid_reading else None,
-    }
-
-
-# Strike selection and risk management. Prices are per unit.
-MIN_RR = 1.05
-LEGS = ("CE", "PE")
-
-
-def dominance(row):
-    call, put = (row["oi"][leg] for leg in LEGS)
-    return (put - call) / (put + call)
-
-
-def floors(history, rows, side):
-    """Compare today's advantage with the typical prior advantage in this direction."""
-    local = median(abs(dominance(r)) for r in rows)
-    # Prior dominance on the other side contributes no positive floor.
-    return {
-        strike: max(0.0, min(side * median(values), local)) if values else 1.0
-        for strike, values in history.items()
-    }
-
-
-def writing(rows):
-    return {
-        leg: [
-            r["strike"]
-            for r in rows
-            if r["change_pct"][leg] > 0
-            and r["indicative_premium_flow"].get(leg, {}).get("inference") == "WRITING_BUILDUP"
-        ]
-        for leg in LEGS
-    }
-
-
-def flow(row, side):
-    """Strengthening defense or retreat of opposing OI, net of adverse changes."""
-    own, defense = LEGS if side == 1 else LEGS[::-1]
-    d = row["change_pct"]
-    inferred = row["indicative_premium_flow"]
-    # A rising option with rising OI can be buying alongside writing
-    # on the other leg. Do not mislabel this as adverse writing.
-    if (
-        inferred.get(own, {}).get("inference") == "BUYING_BUILDUP"
-        and inferred.get(defense, {}).get("inference") == "WRITING_BUILDUP"
-        and d[defense] > 0
-    ):
-        return d[defense] + d[own]
-    return d[defense] - d[own]
-
-
-def itm_indices(size, side):
-    atm = size // 2
-    return (atm - side, atm - 2 * side)
-
-
-def assess_oi(rows, side, minimum):
-    """Rows are sorted low to high with ATM in the middle. Never substitute ATM."""
-    own, defense = LEGS if side == 1 else LEGS[::-1]
-    writers = writing(rows)
-    result = []
-    atm = len(rows) // 2
-    for offset, i in enumerate(itm_indices(len(rows), side), start=1):
-        r = rows[i]
-        k = r["strike"]
-        adjacent = [rows[j] for j in {atm, i - 1, i + 1} if 0 <= j < len(rows)]
-        supporting = [a["strike"] for a in adjacent if side * dominance(a) > 0 and flow(a, side) > 0]
-        # Neighbours corroborate direction. The purchased strike itself
-        # must still pass both absolute and relative OI requirements.
-        if not supporting and len(adjacent) >= 2:
-            recent = [
-                a["strike"]
-                for a in adjacent
-                if a["strike"] in writers[defense]
-                and a["indicative_premium_flow"].get(own, {}).get("premium_change", 0) > 0
-                and flow(a, side) > 0
-            ]
-            if len(recent) >= 2:
-                supporting = recent
-        threshold = minimum[k] if isinstance(minimum, dict) else minimum
-        margin = side * dominance(r)
-        gap = r["oi"][defense] - r["oi"][own]
-        fresh = flow(r, side)
-        change = r["indicative_premium_flow"].get(own, {}).get("premium_change", 0)
-        failures = []
-        if all(writers.values()):
-            failures.append("TWO_SIDED_WRITING")
-        if writers[own]:
-            failures.append("OPPOSING_WRITING")
-        if gap <= 0:
-            failures.append("NO_ABSOLUTE_OI_ADVANTAGE")
-        elif margin < threshold:
-            failures.append("BELOW_RELATIVE_OI_FLOOR")
-        if fresh <= 0:
-            failures.append("OI_DOMINANCE_WEAKENING")
-        if not supporting:
-            failures.append("NO_NEIGHBOUR_CONFIRMATION")
-        if change <= 0:
-            failures.append("NO_PREMIUM_EXPANSION")
-        result.append(
-            dict(
-                strike=k,
-                offset=offset,
-                gap=gap,
-                dominance=margin,
-                minimum=threshold,
-                fresh=fresh,
-                neighbours=sorted(supporting),
-                premium_change=change,
-                failures=failures,
-            )
-        )
-    return result
-
-
-def price_check(signal, context, minute, spot, expiry_day):
-    side = signal["side"]
-    if side * (minute.close - minute.open) <= 0:
-        return "UNCONFIRMED_LAST_MINUTE"
-    if any(side * (value - signal["level"]) <= 0 for value in (minute.close, spot)):
-        return "LEVEL_RECLAIMED"
-    if "confirmation_level" in signal and side * (spot - signal["confirmation_level"]) <= 0:
-        return "REVERSAL_NOT_CONFIRMED"
-    structure = context.get("recent_structure", {})
-    if structure.get("breakout") == side:
-        boundary = structure["high" if side == 1 else "low"]
-        if side * (spot - boundary) <= 0:
-            return "BREAKOUT_RECLAIMED"
-    if side * (spot - signal["invalidation"]) <= 0:
-        return "STRUCTURE_INVALID"
-    if context["high"] <= context["low"]:
-        return "FLAT_BAR"
-    if side * (context["close"] - context["open"]) <= 0:
-        return "DIRECTION_NOT_CONFIRMED"
-    previous = context.get("previous_close")
-    if previous is not None and side * (context["close"] - previous) <= 0:
-        return "NO_CLOSE_FOLLOW_THROUGH"
-    return None
-
-
-def weakening_wall(row, side):
-    """Report barrier pressure only when two OI comparisons corroborate it."""
-    own, defense = LEGS if side == 1 else LEGS[::-1]
-    # A relative shift can coexist with a growing absolute wall. Compare
-    # the actual OI gap as well, using the chain before this scan.
-    prior = row.get("prior_oi", {})
-    if not prior.get(own) or not prior.get(defense):
-        return False
-    if row["oi"][own] - row["oi"][defense] >= prior[own] - prior[defense]:
-        return False
-    for deltas, movement in (
-        (row["change_pct"], row["indicative_premium_flow"]),
-        (row.get("prior_change_pct", {}), row.get("prior_flow", {})),
-    ):
-        if (
-            movement.get(defense, {}).get("inference") != "WRITING_BUILDUP"
-            or movement.get(own, {}).get("premium_change", 0) <= 0
-            or deltas.get(defense, 0) <= 0
-            or deltas.get(defense, 0) <= deltas.get(own, 0)
-        ):
-            return False
-    return True
-
-
-def levels(side, spot, context, rows, reference, step):
-    """Nearest obstacles first. Never discard a close obstacle to improve RR."""
-    role = "RESISTANCE" if side == 1 else "SUPPORT"
-    pool = {p: name for p, name in reference}
-    for row in rows:
-        if side * dominance(row) < 0:
-            # Weakening open interest is evidence of pressure on a level.
-            # A spot confirmation, below, controls when it clears the route.
-            pool.setdefault(row["strike"], "LIVE_OI")
-    for test in context.get("defended_intraday", []):
-        if test["role"] == role:
-            pool[test["level"]] = "DEFENDED_INTRADAY"
-    out = []
-    for price in sorted(pool, reverse=side < 0):
-        if side * (price - spot) <= 0:
-            continue
-        out.append((price, pool[price]))
-    return out
-
-
-def screen_setup(signal, context, minute, spot, expiry_day, rows, minimum, references, step):
-    """One set of gates for historical and current decisions, before quotes."""
-    side = signal["side"]
-    goals = levels(side, spot, context, rows, references, step)[:2]
-    checks = assess_oi(rows, side, minimum)
-    reason = price_check(signal, context, minute, spot, expiry_day)
-    if reason is None:
-        # For opening reversals the signal only becomes actionable beyond
-        # the confirmation extreme. Never roll past the first target after that.
-        anchor = context["close"]
-        if side * (signal.get("confirmation_level", anchor) - anchor) > 0:
-            anchor = signal["confirmation_level"]
-        original = levels(side, anchor, context, rows, references, step)
-        if original and side * (spot - original[0][0]) >= 0:
-            goals = original[:2]
-            reason = "FIRST_OBJECTIVE_ALREADY_REACHED"
-        elif len(goals) < 2:
-            reason = "TWO_OBJECTIVES_REQUIRED"
-        elif side * (goals[0][0] - spot) < 12 * MIN_RR:
-            reason = "OBSTACLE_INSIDE_MINIMUM_REWARD"
-        elif all(r["failures"] for r in checks):
-            reason = "NO_ELIGIBLE_STRIKE"
-    return dict(decision=reason or "AWAITING_QUOTES", objectives=goals, strike_checks=checks)
-
-
-def expected_move(spot, vix, minutes):
-    return spot * vix / 100 * sqrt(max(0, minutes) / (252 * 375))
-
-
-def risk(
-    row,
-    side,
-    spot,
-    targets,
-    vix,
-    minutes,
-    expiry_day,
-    bid,
-    ask,
-    greeks,
-    lot,
-    fee,
-    *,
-    spot_pace=0.0,
-    adverse_distance=None,
-):
-    """Estimate net premium reward with observable costs and target-specific time."""
-    if not all(
-        type(greeks.get(k)) in (float, int) and isfinite(greeks[k])
-        for k in ("iv", "delta", "theta", "gamma", "volume")
-    ):
-        return "MISSING_GREEKS_OR_VOLUME"
-    iv = greeks["iv"]
-    delta = side * greeks["delta"]
-    theta = greeks["theta"]
-    gamma = greeks["gamma"]
-    volume = greeks["volume"]
-    if not (iv > 0 and 0 < delta <= 1 and theta <= 0 and gamma >= 0):
-        return "INVALID_GREEKS"
-
-    spread = ask - bid
-    if not 0 < bid <= ask or lot <= 0 or volume < lot:
-        return "ILLIQUID"
-    if row["premium_change"] <= spread:
-        return "MOMENTUM_BELOW_SPREAD"
-
-    move = expected_move(spot, vix, minutes)
-    d1, d2 = (side * (level - spot) for level in targets)
-    row.update(remaining_move=move, target_distance=d2, directional_pace=spot_pace)
-    if not 0 < d1 < d2 or minutes < THREE / MINUTE or move <= 0:
-        return "INSUFFICIENT_REMAINING_MOVE"
-
-    def time_to_target(distance):
-        volatility_time = minutes * (distance / move) ** 2
-        pace_time = distance / spot_pace if spot_pace > 0 else float("inf")
-        # Use the volatility estimate within its session horizon. When only
-        # sustained price progress supports the target, budget theta through exit.
-        feasible = min(volatility_time, pace_time) <= minutes
-        cost_time = max(THREE / MINUTE, min(volatility_time, minutes))
-        return feasible, cost_time
-
-    _, elapsed = time_to_target(d1)
-    fits, elapsed2 = time_to_target(d2)
-    if not fits:
-        return "INSUFFICIENT_REMAINING_MOVE"
-    decay = abs(theta) * elapsed / 375
-    decay2 = abs(theta) * elapsed2 / 375
-    reward = delta * d1 - decay - spread - fee
-    reward2 = delta * d2 - decay2 - spread - fee
-
-    # Size protection from the confirmed spot risk and implied noise for one
-    # observation interval. Integrate delta until its adverse value reaches
-    # zero. Gamma is material on expiry, where linear loss would overstate it.
-    noise = expected_move(spot, max(iv, vix), THREE / MINUTE)
-    shock = min(noise, max(0.0, adverse_distance)) if adverse_distance is not None else noise
-    distance = min(shock, delta / gamma) if gamma > 0 else shock
-    premium_risk = (delta - gamma * distance / 2) * distance
-    interval_decay = abs(theta) * (THREE / MINUTE) / 375
-    width = round(min(15.0, max(12.0, premium_risk + interval_decay + spread)), 2)
-    rr = reward / (width + fee)
-    row.update(
-        iv=iv,
-        delta=delta,
-        gamma=gamma,
-        expiry_day=expiry_day,
-        volume=volume,
-        bid=bid,
-        ask=ask,
-        spread=spread,
-        theta_cost=decay,
-        theta_cost_t2=decay2,
-        minutes_t1=elapsed,
-        minutes_t2=elapsed2,
-        reward_t2=reward2,
-        trail=width,
-        reward=reward,
-        rr=rr,
-    )
-    if bid <= width:
-        return "PREMIUM_BELOW_RISK"
-    if rr < MIN_RR or reward2 <= reward:
-        return "NET_RR_OR_T2_DECAY"
-    return None
-
-
-def rank(rows):
-    """Rank qualified strikes by OI support first, then by entry quality."""
-    return max(
-        (r for r in rows if not r["failures"]),
-        key=lambda r: (
-            r["gap"],
-            r["dominance"],
-            r["fresh"],
-            r["rr"],
-            r["premium_change"] / r["ask"],
-            -r["spread"] / r["ask"],
-            r["volume"],
-            r["delta"],
-            -r["offset"],
-        ),
-        default=None,
-    )
-
-
-def protection(p, spot, premium):
-    """Stop priority on simultaneous closes. Caller persists and emits alerts."""
-    if premium is not None:
-        p["peak"] = max(p["peak"], premium)
-        p["premium_stop"] = max(p["premium_stop"], round(p["peak"] - p["trail"], 2))
-        if premium <= p["premium_stop"]:
-            return "PREMIUM_STOP"
-    if spot is not None:
-        side = p["side"]
-        if side * (spot - p["stop"]) <= 0:
-            return "STRUCTURAL_STOP"
-        if side * (spot - p["target2"]) >= 0:
-            return "T2_REACHED"
-        if not p["target1_hit"] and side * (spot - p["target"]) >= 0:
-            return "T1"
-    return "HOLD" if spot is not None and premium is not None else "DATA_GAP"
-
-
-def manage_closes(state, bars, option_bars, through, now, deadline):
-    p = state["position"]
-    if now >= deadline or timestamp(p["opened_at"]).date() < now.date():
-        return close_position(state, now, "SESSION_EXIT")
-    seen = timestamp(p["monitored_through"])
-    spot_by_time = {b.start + MINUTE: b.close for b in bars}
-    premium_by_time = {b.start + MINUTE: b.close for b in option_bars if b.volume > 0}
-    changes = []
-    while seen + THREE <= through:
-        at = seen + THREE
-        spot, premium = spot_by_time.get(at), premium_by_time.get(at)
-        previous = p["premium_stop"]
-        updated = p.copy()
-        outcome = protection(updated, spot, premium)
-        info = dict(
-            spot=spot,
-            observed_at=at.isoformat(),
-            option_quote=(
-                {"price": premium, "side": "CLOSE", "at": at.isoformat()} if premium else None
-            ),
-        )
-        if outcome == "DATA_GAP":
-            # Do not advance over missing history or infer a fill. Still protect
-            # against a current stop or spot T2 if an earlier close is missing.
-            current = spot_by_time.get(through)
-            last = premium_by_time.get(through)
-            decision = protection(p.copy(), current, last)
-            if decision in ("PREMIUM_STOP", "STRUCTURAL_STOP", "T2_REACHED"):
-                return close_position(
-                    state,
-                    now,
-                    decision,
-                    spot=current,
-                    observed_at=through.isoformat(),
-                    pending_interval={"start": at.isoformat()},
-                    option_quote=(
-                        {"price": last, "side": "CLOSE", "at": through.isoformat()} if last else None
-                    ),
-                )
-            return {
-                "action": "DATA_GAP",
-                "missing_at": at.isoformat(),
-                "spot_missing": spot is None,
-                "premium_missing": premium is None,
+    """Rebuild the opening map's path from closes available at this scan."""
+    completed = [b for b in bars if opens <= b.start < through]
+    open_price = next((b.open for b in completed if b.start == opens), None)
+    by_strike = {row.price: row for row in evidence or []}
+    references = []
+    for level, recorded in sorted(opening_references(mapping).items()):
+        row = by_strike.get(level)
+        for item in recorded:
+            support = item["role"] == "SUPPORT"
+            side = 1 if support else -1
+            breaches = []
+            outside = False
+            for bar in completed:
+                distance = side * (bar.close - level)
+                if distance < 0 and not outside:
+                    breaches.append(bar.start + MINUTE)
+                if distance:
+                    outside = distance < 0
+            state = "PENDING_OPENING_CANDLE"
+            if completed:
+                if outside:
+                    state = "BREACHED"
+                elif breaches:
+                    state = "RECLAIMED"
+                else:
+                    state = "ON_ORIGINAL_SIDE"
+            reference = {
+                "price": level, "preopen_role": item["role"], "close_status": state,
+                "spot_distance": None if spot is None else round(spot - level, 2),
             }
-        p.update(updated)
-        p["monitored_through"] = at.isoformat()
-        if outcome == "T1":
-            p.update(target1_hit=True, fraction=0.5, target2_active_at=at.isoformat())
-            changes.append(event_id(state, "T1", "FIRST_OBJECTIVE", p, now, **info))
-        elif outcome != "HOLD":
-            return close_position(state, now, outcome, **info)
-        elif p["premium_stop"] > previous and at == through:
-            changes.append(
-                event_id(state, "SL_REVISED", "CLOSE_TRAIL", p, now, revision=at.isoformat(), **info)
-            )
-        seen = at
-    return dict(
-        action="HOLD",
-        fraction=p["fraction"],
-        stop=p["premium_stop"],
-        alerts=changes,
-        observed_at=seen.isoformat(),
-        spot=spot_by_time.get(seen),
-        premium=premium_by_time.get(seen),
-    )
+            if breaches:
+                reference["first_breach"] = breaches[0].isoformat()
+                reference["last_breach"] = breaches[-1].isoformat()
+            if row:
+                reference.update(
+                    current_call_oi=row.call.now.oi, current_put_oi=row.put.now.oi,
+                    fresh_oi_for_original_role=row.fresh_support(side),
+                )
+            references.append(reference)
+    return {"open": open_price, "prior_close": mapping["prior"][4],
+            "active_opening_range": opening_band(mapping), "levels": references}
 
 
-def oi_floors(samples, rows, through, source, expiry):
-    """Use this session and the same expiry, provider and strike. No later observations."""
-    history = {r["strike"]: [] for r in rows}
-    for sample in samples:
-        if sample["expiry"] != expiry or sample.get("source", "UPSTOX") != source:
-            continue
-        at = timestamp(sample["received_at"])
-        if at.date() != through.date() or at >= through:
-            continue
-        for k, values in history.items():
-            c, p = (sample["legs"].get(f"{k:.1f}:{leg}", [None, 0])[1] for leg in LEGS)
-            if min(c, p) > 0:
-                values.append((p - c) / (c + p))
-    return {leg: floors(history, rows, side) for leg, side in zip(LEGS, (1, -1))}
-
-
-def window_evidence(samples, through, expiry, sample, previous, window, changes):
-    source = sample["source"]
-    older = chain_at(samples, through - 2 * THREE, expiry, source)
-    earlier = compare_chain(previous, older, window)
-    rows = [strike_oi_evidence(k, sample, previous, changes, earlier) for k in window]
-    if older:
-        for row in rows:
-            prior = strike_oi_evidence(row["strike"], previous, older, earlier, {})
-            row["prior_flow"] = prior["indicative_premium_flow"]
-            row["prior_oi"] = prior["oi"]
-    return rows
-
-
-# Store only parsed market data in the existing daily audit. Keep the
-# rolling OI cache small and never record raw HTTP responses or credentials.
-CHAIN_FIELDS = (
-    "instrument_key", "strike", "side", "oi", "ltp", "bid", "ask",
-    "volume", "iv", "delta", "gamma", "theta",
-)
-
-
-def chain_record(sample, contracts):
-    if not sample:
+def structure(
+    side: int, bars: list[Bar], last_minute: Bar, spot: float,
+    previous_spot: float | None, mapping: dict, grid: list[float], rows: list[Strike],
+) -> Setup | None:
+    if len(bars) < 2:
         return None
-    lots = {c["instrument_key"]: c["lot_size"] for c in contracts}
-    return {
-        "source": sample["source"],
-        "received_at": sample["received_at"],
-        "expiry": sample["expiry"],
-        "columns": [*CHAIN_FIELDS, "lot_size"],
-        "rows": [
-            [*(row.get(field) for field in CHAIN_FIELDS), lots.get(row["instrument_key"])]
-            for row in sample["quotes"].values()
+    last, prior = bars[-1], bars[-2]
+    if prior.start + INTERVAL != last.start:
+        return None
+    baseline = prior.close if previous_spot is None else previous_spot
+    if not all(
+        directional_prices(side, newer, older)
+        for newer, older in ((spot, baseline), (spot, last_minute.open),
+                             (last.close, last.open), (last.close, prior.close))
+    ):
+        return None
+    low, high, origin = overlap_range(bars[:-1])
+    edge = high if side == 1 else low
+    start = min(baseline, prior.close) if side == 1 else max(baseline, prior.close)
+    pivot_highs, pivot_lows = [], []
+    for left, center, right in zip(bars[:-1], bars[1:-1], bars[2:-1]):
+        if center.high > max(left.high, right.high):
+            pivot_highs.append(center.high)
+        if center.low < min(left.low, right.low):
+            pivot_lows.append(center.low)
+    # In a range with established swing boundaries, crossing a mapped level
+    # inside the range is still an internal move. An opening transition can
+    # act on a mapped level before both swing boundaries are established.
+    known = {float(item["price"]) for item in mapping["levels"]}
+    balanced_history = bool(pivot_highs and pivot_lows)
+    prior_touch = prior.high if side == 1 else prior.low
+    crossed = [
+        k for k in known
+        if side * (start - k) <= 0 < side * (spot - k)
+        and (
+            not balanced_history
+            or directional_prices(side, spot, edge) and side * (prior_touch - k) < 0
+        )
+    ]
+    # Nearby closing-OI levels remain usable after the open. Their crossing
+    # requires a completed close and fresh spot on the new side of the level.
+    for nearby in mapping.get("nearby_levels", ()):
+        price = float(nearby["price"])
+        if price not in known and side * (start - price) <= 0 and all(
+            directional_prices(side, observed, price) for observed in (last.close, spot)
+        ):
+            crossed.append(price)
+    stop = last.low if side == 1 else last.high
+    if crossed:
+        trigger = max(crossed, key=lambda level: side * level)
+        return Setup(side, trigger, stop, origin, "PREOPEN_LEVEL_BREAK") if directional_prices(side, spot, stop) else None
+
+    prior_extreme = float(mapping["prior"][2 if side == 1 else 3])
+    if (
+        side * (start - prior_extreme) <= 0
+        and all(directional_prices(side, price, prior_extreme) for price in (last.close, spot))
+        and directional_prices(side, spot, stop)
+    ):
+        return Setup(side, prior_extreme, stop, origin, "PREOPEN_PRIOR_EXTREME_BREAK")
+
+    # A mapped floor/ceiling can hold without a crossing between two scans.
+    prior_test = prior.low if side == 1 else prior.high
+    rejection_edge = prior.high if side == 1 else prior.low
+    defended = min(stop, prior_test) if side == 1 else max(stop, prior_test)
+    touched = [
+        k for k in opening_references(mapping)
+        if nearest(grid, k) == nearest(grid, stop) == nearest(grid, prior_test)
+        and side * (defended - k) <= 0
+        and all(directional_prices(side, price, k) for price in (prior.close, last.close, spot))
+    ]
+    if (
+        touched and directional_prices(side, last.close, rejection_edge)
+        and directional_prices(side, spot, edge)
+        and directional_prices(side, spot, defended)
+    ):
+        return Setup(side, max(touched, key=lambda k: side * k), defended, prior.start, "PREOPEN_LEVEL_RETEST")
+
+    band_low, band_high = opening_band(mapping)
+    # Keep mapped levels authoritative while spot is still trading inside
+    # the opening band. Confirm a move outside on both close and fresh spot
+    # before allowing a newly formed OI-supported structure.
+    outside_low = spot < band_low and last.close < band_low
+    outside_high = spot > band_high and last.close > band_high
+    if not (outside_low or outside_high):
+        return None
+    if not any(
+        (outside_low and row.price < band_low or outside_high and row.price > band_high)
+        and side * row.dominance > 0 and row.fresh_support(side) > 0
+        for row in rows
+    ):
+        return None
+    before, after = (prior.high, last.low) if side == 1 else (prior.low, last.high)
+    if directional_prices(side, after, before) and directional_prices(side, spot, before):
+        # A completed bar separated from the preceding range is structural
+        # continuation, even if an earlier session extreme is farther away.
+        crossed.append(before)
+    swing_prices = pivot_highs if side == 1 else pivot_lows
+    overlap_edge = edge
+    zone = nearest(grid, overlap_edge)
+    same_zone = [k for k in swing_prices if nearest(grid, k) == zone]
+    edge = max([overlap_edge, *same_zone], key=lambda k: side * k)
+    if side * (start - edge) <= 0 and all(
+        directional_prices(side, price, edge) for price in (last.close, spot)
+    ):
+        crossed.append(edge)
+    kind = "POST_BREAK_OI_STRUCTURE"
+    if not crossed:
+        prior_test = prior.low if side == 1 else prior.high
+        rejection_edge = prior.high if side == 1 else prior.low
+        held = nearest(grid, prior_test)
+        # A confirmed push away from two tests of one zone can trade when
+        # the current quote clears the wider range, with the preceding
+        # bar's extreme already cleared by a completed close.
+        defended = min(stop, prior_test) if side == 1 else max(stop, prior_test)
+        if (
+            held != nearest(grid, stop)
+            or side * (defended - held) < 0
+            or directional_prices(side, last.close, overlap_edge)
+            or not directional_prices(side, last.close, rejection_edge)
+            or not directional_prices(side, spot, edge)
+        ):
+            return None
+        crossed.append(edge)
+        stop = defended
+        kind = "POST_BREAK_OI_REJECTION"
+    trigger = max(crossed, key=lambda level: side * level)
+    if not directional_prices(side, spot, stop):
+        return None
+    return Setup(side, trigger, stop, origin, kind)
+
+
+def live_oi_exits(side: int, spot: float, rows: list[Strike]) -> tuple[list[float], float | None]:
+    """Take forward barriers and a defended adverse level from this scan."""
+    targets, stops = [], []
+    for row in rows:
+        distance = side * (row.price - spot)
+        dominance = side * row.dominance
+        if distance > 0 and dominance < 0:
+            targets.append(row.price)
+        elif distance < 0 and row.fresh_support(side) > 0:
+            own, other = row.legs(side)
+            if dominance > 0 or (other.writing and own.premium_change > 0):
+                stops.append(row.price)
+    targets.sort(key=lambda level: side * level)
+    return targets[:2], max(stops, key=lambda level: side * level) if stops else None
+
+
+@dataclass(frozen=True)
+class Scan:
+    at: datetime
+    through: datetime
+    opens: datetime
+    deadline: datetime
+    bars: list[Bar]
+    mapping: dict | None
+    spot: dict | None
+    vix: dict | None
+    chain: Chain | None
+    history: list[Chain]
+    previous_spot: float | None
+
+
+@dataclass(frozen=True)
+class Idea:
+    setup: Setup
+    options: list[Strike]
+    targets: list[float]
+    stop: float
+    window: list[float]
+    diagnostics: list[dict]
+
+
+def screen(scan: Scan) -> tuple[Idea | None, dict]:
+    if scan.at >= instant(scan.at.date(), 15, 0) or scan.at >= scan.deadline:
+        return None, {"decision": "ENTRY_CUTOFF"}
+    if scan.through <= scan.opens:
+        audit = {"decision": "COLLECTING_OPENING_BASELINE"}
+        if scan.mapping:
+            reading = read_quote(scan.spot, "last_price", scan.opens, scan.at)
+            audit["opening_context"] = opening_context(
+                scan.mapping, scan.bars, scan.opens, scan.through, reading.price if reading else None,
+            )
+        return None, audit
+    if not scan.chain or not scan.mapping or scan.mapping.get("expiry") != scan.chain.expiry:
+        return None, {"decision": "MISSING_OPENING_MAP_OR_CHAIN"}
+    if not scan.through <= scan.chain.at <= scan.at < scan.through + INTERVAL:
+        return None, {"decision": "STALE_CHAIN_OR_DISPATCH"}
+    spot = read_quote(scan.spot, "last_price", scan.through, scan.at)
+    vix = read_quote(scan.vix, "last_price", scan.through, scan.at)
+    if not spot or not vix:
+        return None, {"decision": "STALE_SPOT_OR_VIX"}
+    step = number(scan.mapping["strike_step"], minimum=0.01)
+    grid = scan.chain.grid
+    window = option_window(grid, spot.price, step)
+    if not window:
+        return None, {"decision": "INCOMPLETE_SEVEN_STRIKE_CHAIN"}
+    past = [
+        item for item in scan.history
+        if item.source == scan.chain.source and item.expiry == scan.chain.expiry
+        and item.at.date() == scan.at.date() and item.at < scan.through
+    ]
+    same_slot = [c for c in past if c.at >= scan.through - INTERVAL]
+    if not same_slot:
+        return None, {"decision": "MISSING_PREVIOUS_CHAIN"}
+    try:
+        rows = movements(scan.chain, max(same_slot, key=lambda item: item.at), window)
+    except ScannerError as error:
+        return None, {"decision": str(error)}
+    audit = {
+        "spot": spot.price,
+        "opening_context": opening_context(scan.mapping, scan.bars, scan.opens, scan.through, spot.price, rows),
+        "window": [
+            {
+                "strike": row.price, "call_oi": row.call.now.oi, "put_oi": row.put.now.oi,
+                "call_oi_change": row.call.oi_change, "put_oi_change": row.put.oi_change,
+                "call_premium_change": row.call.premium_change, "put_premium_change": row.put.premium_change,
+                "call_writing": row.call.writing, "put_writing": row.put.writing,
+                "bullish_oi": row.fresh_support(1), "bearish_oi": row.fresh_support(-1),
+            }
+            for row in rows
         ],
     }
-
-
-def recorded_quote(quote):
-    if not quote:
-        return None
-    return {k: quote[k] for k in ("timestamp", "last_price", "bid", "ask") if k in quote}
-
-
-def comparison_quotes(api, contracts, spot, through, expires, clock):
-    """Independent snapshot for replay. It never supplies a live entry quote."""
-    at = clock()
-    if at >= expires:
-        return None
-    index = quote_value(spot, "last_price", through, at)
-    if not index:
-        return None
-    window = option_window(grid_for(contracts), index[0])
-    if len(window) != OI_WINDOW_SIZE:
-        return None
-    strikes_by_leg = {
-        leg: {window[i] for i in itm_indices(len(window), side)}
-        for leg, side in (("CE", 1), ("PE", -1))
-    }
-    keys = [
-        c["instrument_key"]
-        for c in contracts
-        if c["strike_price"] in strikes_by_leg.get(c["instrument_type"], ())
+    writers = (any(row.call.writing for row in rows), any(row.put.writing for row in rows))
+    if all(writers):
+        return None, dict(audit, decision="TWO_SIDED_WRITING")
+    # Both option legs must corroborate direction across the window, in
+    # addition to the OI support checked on the strike selected below.
+    calls = median(row.call.premium_change for row in rows)
+    puts = median(row.put.premium_change for row in rows)
+    side = 1 if calls > 0 > puts else -1 if puts > 0 > calls else 0
+    if not side or writers[0 if side == 1 else 1]:
+        return None, dict(audit, decision="OPPOSING_WRITING_OR_MIXED_PREMIUMS")
+    audit["side"] = side
+    # Use the seven levels to establish directional context before the
+    # candidate test. Existing support/resistance contributes when a
+    # multi-strike zone also shows fresh participation in that direction.
+    defended_side = [
+        row for row in rows if side * (spot.price - row.price) >= 0
     ]
-    if not keys:
-        return None
-    request = [INDEX, *keys]
-    try:
-        raw = api.audit_quotes(request)
-        quotes = {k: recorded_quote(raw.get(k)) for k in request}
-    except FEED_ERRORS as exc:
-        return {"requested_at": at.isoformat(), "error": str(exc)}
-    received = clock()
-    return {
-        "requested_at": at.isoformat(),
-        "received_at": received.isoformat(),
-        "within_slot": received < expires,
-        "quotes": quotes,
-    }
-
-
-def scan_record(through, bars, option_bars, position, sample, contracts, spot, vix):
-    """Preserve the inputs available at decision time, including skipped scans."""
-    record = {
-        "through": through.isoformat(),
-        "spot": recorded_quote(spot),
-        "india_vix": recorded_quote(vix),
-        "chain": chain_record(sample, contracts),
-        "spot_minutes": [serialize_bar(b) for b in bars if b.start + MINUTE <= through],
-        "position_before": position,
-    }
-    if position and position.get("strategy") == 147:
-        seen = timestamp(position["monitored_through"])
-        record["position_closes"] = [
-            {"at": (b.start + MINUTE).isoformat(), "close": b.close, "volume": b.volume}
-            for b in option_bars if seen < b.start + MINUTE <= through
-        ]
-    return record
-
-
-def entry_scan(
-    state,
-    bars,
-    opens,
-    through,
-    deadline,
-    contracts,
-    expiry,
-    sample,
-    spot_quote,
-    vix_quote,
-    get_quotes,
-    clock,
-    management,
-):
-    now = clock()
-    result = {
-        "expected_through": through.isoformat(),
-        "entry_checked_at": now.isoformat(),
-        "position_action": management,
-        "selected_expiry": expiry,
-        "setup_checks": [],
-    }
-
-    def skip(reason):
-        if management["action"] == "EXIT":
-            return dict(result, decision="POSITION_CLOSED", next_setup_decision=reason)
-        return dict(result, decision=reason)
-
-    if state["position"]:
-        return skip(
-            "POSITION_EVENT_UNRESOLVED" if management["action"] == "DATA_GAP" else "POSITION_OPEN"
-        )
-    cutoff = min(deadline, day_time(now, 15, 0))
-    if now >= cutoff:
-        return skip("ENTRY_CUTOFF")
-    if management["action"] == "EXIT" and (
-        management.get("pending_interval") or management.get("observed_at") != through.isoformat()
-    ):
-        return skip("EXIT_RECONCILIATION")
-    if management["action"] == "EXIT":
-        state["last_exit_slot"] = through.isoformat()
-    elif state.get("last_exit_slot") == through.isoformat():
-        return skip("EXIT_ALREADY_PROCESSED")
-    if state.get("last_entry_slot", "") >= through.isoformat():
-        return skip("DUPLICATE_ENTRY_SLOT")
-    if through <= opens:
-        return skip("COLLECTING_OPENING_BASELINE")
-    if not minutes_for(through) <= {b.start for b in bars}:
-        return skip("INCOMPLETE_SPOT_BAR")
-    if not expiry or not contracts:
-        return skip("NO_LISTED_NIFTY_EXPIRY")
-    mapping = state["map"]
-    if (
-        not mapping
-        or mapping["expiry"] != expiry
-        or not mapping["levels"]
-        or mapping["session"] >= now.date().isoformat()
-    ):
-        return skip("OPENING_MAP_UNAVAILABLE")
-    live = quote_value(spot_quote, "last_price", through, now)
-    vix = quote_value(vix_quote, "last_price", through, now)
-    if not live or not vix or now >= through + THREE:
-        return skip("STALE_SPOT_OR_VIX")
-    spot = live[0]
-    result["spot"] = spot
-    grid = grid_for(contracts)
-    window = option_window(grid, spot)
-    step = mapping["strike_step"]
-    if len(window) != OI_WINDOW_SIZE or any(b - a != step for a, b in zip(window, window[1:])):
-        return skip("INCOMPLETE_STRIKE_GRID")
-    if (
-        not sample
-        or sample["expiry"] != expiry
-        or not snapshot_in_slot(sample, through)
-        or timestamp(sample["received_at"]) > now
-    ):
-        return skip("MISSING_CHAIN")
-    source = sample["source"]
-    previous = chain_at(state["samples"], through - THREE, expiry, source)
-    changes = compare_chain(sample, previous, window)
-    if any(len(changes.get(k, {})) != 2 for k in window):
-        return skip("NO_COMPARABLE_CHAIN")
-    for k in window:
-        for leg in LEGS:
-            key = f"{k:.1f}:{leg}"
-            if sample["legs"][key][1] <= 0 or not all(
-                s.get("premiums", {}).get(key) for s in (previous, sample)
-            ):
-                return skip("INCOMPLETE_PREMIUM_OR_OI")
-    rows = window_evidence(state["samples"], through, expiry, sample, previous, window, changes)
-    expiry_day = expiry == now.date().isoformat()
-    minimum_by_leg = oi_floors(state["samples"], rows, through, source, expiry)
-    result["oi_update"] = {
-        "source": source,
-        "window": rows,
-        "writing": writing(rows),
-        "barrier_pressure": {
-            leg: [row["strike"] for row in rows if side * dominance(row) < 0 and weakening_wall(row, side)]
-            for leg, side in (("CE", 1), ("PE", -1))
-        },
-        "minimum_by_leg": minimum_by_leg,
-        "baseline_at": previous["received_at"],
-    }
-    closed = [b for b in bars if b.start < through]
-    context, _ = price_event(closed, opens, through, mapping)
-    result["market"] = context
-    if (
-        context.get("through") != through.isoformat()
-        or context.get("conflicting_level_events")
-        or context.get("regime") == "DATA_GAP"
-    ):
-        return skip("CONFLICT_OR_DATA_GAP")
-    signals = context.get("price_candidates", [])
-    if not signals:
-        if context.get("regime") == "SIDEWAYS":
-            return skip("SIDEWAYS_INSIDE_RANGE")
-        return skip("WATCHING_LEVELS")
-    references = [(level.price, level.label) for level in market_levels(mapping)]
-    references.append((mapping["prior"][4], "PRIOR_CLOSE"))
-    qualified = []
-    last = state.get("last_strategy_exit")
-    for signal in signals:
-        side = signal["side"]
-        ev = dict(signal=signal)
-        result["setup_checks"].append(ev)
-        exited = state.get("direction_exits", {}).get(str(side))
-        if last and (
-            exited
-            and timestamp(signal["structure_at"]) <= timestamp(exited)
-            or management["action"] == "EXIT"
-            and (last["side"] == side or signal["kind"] not in REVERSAL_KINDS)
-        ):
-            ev["decision"] = "FRESH_STRUCTURE_REQUIRED"
-            continue
-        minimum = minimum_by_leg["CE" if side == 1 else "PE"]
-        ev.update(
-            screen_setup(signal, context, closed[-1], spot, expiry_day, rows, minimum, references, step)
-        )
-        if ev["decision"] == "AWAITING_QUOTES":
-            qualified.append(ev)
-    if not qualified:
-        return skip(result["setup_checks"][0]["decision"])
-    if len({ev["signal"]["side"] for ev in qualified}) > 1:
-        return skip("CONFLICTING_DIRECTIONS")
-    ev = qualified[0]
-    for other in qualified[1:]:
-        other["decision"] = "LOWER_PRIORITY_SAME_DIRECTION"
-    signal = ev["signal"]
-    side = signal["side"]
-    movements = [
-        *context.get("recent_structure", {}).get("close_changes", ()),
-        context["close"] - context["open"],
+    clusters: list[list[Strike]] = []
+    current: list[Strike] = []
+    for row in defended_side:
+        if side * row.dominance > 0:
+            current.append(row)
+        elif current:
+            clusters.append(current)
+            current = []
+    if current:
+        clusters.append(current)
+    corroborated = [
+        group for group in clusters
+        if len(group) > 1 and any(row.fresh_support(side) > 0 for row in group)
     ]
-    # Credit directional pace only when the existing continuation window
-    # confirms sustained progress. Use its slowest move, not the breakout spike.
-    pace = (
-        max(0.0, min(side * change for change in movements)) / (THREE / MINUTE)
-        if len(movements) == 3 and signal["kind"] == "CONTINUATION"
-        else 0.0
-    )
-    kind = "CE" if side == 1 else "PE"
-    goals = [k for k, _ in ev["objectives"]]
-    checks = ev["strike_checks"]
-    listed = {
-        c["instrument_key"]: c
-        for c in contracts
-        if c["expiry"] == expiry and c["instrument_type"] == kind
+    chain_flow = median(row.fresh_support(side) for row in rows)
+    audit["chain_oi_confirmation"] = {
+        "median_fresh_support": chain_flow,
+        "defended_zones": [[row.price for row in group] for group in corroborated],
     }
-    keys = []
-    for r in checks:
-        if r["failures"]:
-            continue
-        name = f"{r['strike']:.1f}:{kind}"
-        key = sample["legs"][name][0]
-        if key not in listed or listed[key]["strike_price"] != r["strike"]:
-            r["failures"].append("CONTRACT_MISMATCH")
-            continue
-        r.update(key=key, name=name)
-        keys.append(key)
-    if not keys:
-        ev["decision"] = "NO_ELIGIBLE_STRIKE"
-        return skip(ev["decision"])
-    try:
-        quotes = get_quotes(keys + [INDEX])
-    except FEED_ERRORS as exc:
-        result["decision_error"] = str(exc)
-        result["quote_check"] = {"missing": [INDEX, *keys]}
-        return skip("QUOTE_UNAVAILABLE")
-    now = clock()
-    result["quote_check"] = {
-        "at": now.isoformat(),
-        "quotes": {key: recorded_quote(quotes.get(key)) for key in [INDEX, *keys]},
-    }
-    fresh = quote_value(quotes.get(INDEX), "last_price", through, now)
-    if now >= min(cutoff, through + THREE) or (
-        not fresh
-        or fresh[1] < live[1]
-        or option_window(grid, fresh[0]) != window
-        or price_check(signal, context, closed[-1], fresh[0], expiry_day)
-        or levels(side, fresh[0], context, rows, references, step)[:2] != ev["objectives"]
-        or any(
-            min(spot, fresh[0]) <= price <= max(spot, fresh[0]) and price != spot
-            for price, _ in references
-        )
-    ):
-        return skip("ENTRY_MOVED_OR_EXPIRED")
-    try:
-        fee = read_number(os.getenv("ROUND_TRIP_POINTS", "0.75"), "cost allowance", nonnegative=True)
-    except DataError:
-        return skip("INVALID_COST_ALLOWANCE")
-    result["round_trip_points"] = fee
-    for r in checks:
-        if r["failures"]:
-            continue
-        key = r["key"]
-        bid, ask = (quote_value(quotes.get(key), field, through, now) for field in ("bid", "ask"))
-        if (
-            not bid
-            or not ask
-            or now - bid[1] > MINUTE
-            or now - fresh[1] > MINUTE
-            or now - vix[1] > MINUTE
-            or now - timestamp(sample["received_at"]) > MINUTE
-        ):
-            r["failures"].append("STALE_QUOTE")
-            continue
-        if bid[0] <= previous["premiums"][r["name"]] or ask[0] < sample["premiums"][r["name"]]:
-            r["failures"].append("PREMIUM_REVERSED")
-            continue
-        # Retain the inputs that determined acceptance or rejection, so a
-        # recorded risk decision can be reproduced without a live data call.
-        quote = sample["quotes"][r["name"]]
-        inputs = dict(
-            side=side,
-            spot=fresh[0],
-            targets=goals,
-            vix=vix[0],
-            minutes=(deadline - now) / MINUTE,
-            expiry_day=expiry_day,
-            bid=bid[0],
-            ask=ask[0],
-            greeks={field: quote.get(field) for field in ("iv", "delta", "gamma", "theta", "volume")},
-            lot=listed[key]["lot_size"],
-            fee=fee,
-            spot_pace=pace,
-            adverse_distance=side * (fresh[0] - signal["invalidation"]),
-        )
-        r.update(risk_inputs=inputs, quote_at=bid[1].isoformat(), spot_at=fresh[1].isoformat())
-        error = risk(r, **inputs)
-        if error:
-            r["failures"].append(error)
-    best = rank(checks)
-    if not best:
-        ev["decision"] = (
-            "INCOMPLETE_ENTRY_FEED"
-            if any(
-                reason in {"STALE_QUOTE", "MISSING_GREEKS_OR_VOLUME", "INVALID_GREEKS"}
-                for r in checks
-                for reason in r["failures"]
-            )
-            else "NO_ELIGIBLE_STRIKE"
-        )
-        return skip(ev["decision"])
-    ev["decision"] = "SELECTED"
-    p = dict(
-        listed[best["key"]],
-        strategy=147,
-        id=signal["id"],
-        side=side,
-        scenario=signal["scenario"],
-        level=signal["level"],
-        opened_at=now.isoformat(),
-        monitored_through=through.isoformat(),
-        strike=best["strike"],
-        entry_spot=fresh[0],
-        entry_ask=best["ask"],
-        stop=signal["invalidation"],
-        premium_stop=round(best["ask"] - best["trail"], 2),
-        peak=best["ask"],
-        trail=best["trail"],
-        target=goals[0],
-        target2=goals[1],
-        target1_hit=False,
-        fraction=1.0,
-        reward_risk=best["rr"],
-        vix=vix[0],
-        iv=best["iv"],
-        remaining_move=best["remaining_move"],
+    if chain_flow <= 0 and not corroborated:
+        return None, dict(audit, decision="NO_DIRECTIONAL_CHAIN_OI")
+    bars = candles3([b for b in scan.bars if b.start < scan.through], scan.opens)
+    if not bars or bars[-1].start + INTERVAL != scan.through or scan.bars[-1].start + MINUTE != scan.through:
+        return None, dict(audit, decision="MISSING_COMPLETED_BAR")
+    setup = structure(side, bars, scan.bars[-1], spot.price, scan.previous_spot, scan.mapping, grid, rows)
+    if not setup:
+        return None, dict(audit, decision="NO_STRUCTURAL_BREAK")
+    checks, eligible = [], []
+    for k in itm(window, side):
+        row = rows[window.index(k)]
+        own, other = row.legs(side)
+        floor = support_floor(rows, past, row.price, side)
+        reasons = []
+        if other.now.oi <= own.now.oi:
+            reasons.append("NO_ABSOLUTE_OI_ADVANTAGE")
+        if side * row.dominance < floor:
+            reasons.append("BELOW_DYNAMIC_OI_FLOOR")
+        if row.fresh_support(side) <= 0:
+            reasons.append("NO_FRESH_OI_SUPPORT")
+        if own.premium_change <= 0:
+            reasons.append("NO_CONTRACT_PREMIUM_EXPANSION")
+        if not reasons:
+            eligible.append(row)
+        checks.append({
+            "strike": row.price, "gap": other.now.oi - own.now.oi, "floor": floor,
+            "relative_oi": side * row.dominance, "fresh_oi": row.fresh_support(side), "failures": reasons,
+        })
+    targets, stop = live_oi_exits(side, spot.price, rows)
+    audit.update(
+        candidates=checks, targets=targets, trigger=setup.trigger,
+        setup_invalidation=setup.invalidation, invalidation=stop, structure_source=setup.kind,
+        target_sources=["LIVE_OI"] * len(targets), stop_source="LIVE_OI" if stop is not None else None,
     )
-    state.update(position=p, last_entry_slot=through.isoformat())
-    identity = event_id(state, "ENTRY", signal["kind"], p, now)
-    return dict(result, decision="ENTRY", alert_id=identity, selected_position=p)
+    if not eligible:
+        return None, dict(audit, decision="NO_ELIGIBLE_STRIKE")
+    if len(targets) != 2:
+        return None, dict(audit, decision="TWO_LIVE_OI_TARGETS_UNAVAILABLE")
+    if stop is None:
+        return None, dict(audit, decision="NO_DEFENDED_LIVE_OI_STOP")
+    return Idea(setup, eligible, targets, stop, window, checks), dict(audit, decision="WAITING_FOR_REFRESH")
 
 
-def _run_market(
-    state: dict,
-    api: MarketData,
-    preopen: bool,
-    clock: Callable = lambda: datetime.now(IST),
-) -> dict:
-    started = clock()
-    today = started.date()
-    roll_state(state, today)
-    position = state["position"]
+def implied_move(spot: float, volatility: float, minutes: float) -> float:
+    return spot * volatility / 100 * math.sqrt(minutes / (TRADING_DAYS * EXCHANGE_MINUTES))
+
+
+def price_risk(
+    scan: Scan, idea: Idea, option: Option, spot: float, bid: float, ask: float,
+    vix: float, at: datetime, cost: float,
+) -> tuple[dict | None, str | None]:
+    if None in (option.delta, option.gamma, option.theta, option.iv, option.volume):
+        return None, "MISSING_GREEKS_OR_VOLUME"
+    side = idea.setup.side
+    delta = side * option.delta
+    gamma, theta, iv = option.gamma, option.theta, option.iv
+    if not 0 < delta <= 1 or gamma < 0 or theta > 0 or iv <= 0:
+        return None, "INVALID_GREEKS"
+    if not 0 < bid <= ask or option.lot <= 0 or option.volume < option.lot:
+        return None, "INVALID_SPREAD_OR_VOLUME"
+    time_left = (scan.deadline - at) / MINUTE
+    if time_left < INTERVAL / MINUTE:
+        return None, "SESSION_TOO_SHORT"
+    d1, d2 = (side * (level - spot) for level in idea.targets)
+    if not 0 < d1 < d2:
+        return None, "TARGET_ALREADY_REACHED"
+    market_move = implied_move(spot, vix, time_left)
+    if d2 > market_move:
+        return None, "T2_OUTSIDE_REMAINING_MARKET_MOVE"
+    shock = min(
+        side * (spot - idea.stop),
+        implied_move(spot, max(iv, vix), INTERVAL / MINUTE),
+    )
+    trail_distance = min(shock, delta / gamma) if gamma else shock
+    modeled_loss = delta * trail_distance - gamma * trail_distance ** 2 / 2
+    trail = round(max(MIN_TRAIL, min(MAX_TRAIL, modeled_loss)), 2)
+    spread = ask - bid
+    net_risk = trail + spread + cost
+    rewards = []
+    for distance in (d1, d2):
+        elapsed = max(INTERVAL / MINUTE, time_left * (distance / market_move) ** 2)
+        theta_cost = abs(theta) * elapsed / EXCHANGE_MINUTES
+        rewards.append(delta * distance - theta_cost - spread - cost)
+    rr = rewards[0] / net_risk
+    evidence = {"rr": rr, "trail": trail, "reward_at_t1": rewards[0], "reward_at_t2": rewards[1]}
+    if bid <= trail or rr < MIN_RR or rewards[1] <= rewards[0]:
+        return evidence, "INADEQUATE_NET_REWARD"
+    return evidence, None
+
+
+Refresh = Callable[[list[str]], tuple[dict, datetime]]
+
+
+def decide(scan: Scan, refresh: Refresh | None, cost: float) -> dict:
+    idea, audit = screen(scan)
+    if idea is None or refresh is None:
+        return audit
+    contracts = [row.legs(idea.setup.side)[0] for row in idea.options]
+    try:
+        quotes, now = refresh([INDEX, *(leg.now.key for leg in contracts)])
+    except ScannerError as error:
+        return dict(audit, decision=str(error))
+    audit["refresh"] = {"at": now.isoformat(), "quotes": quotes}
+    if now >= min(scan.through + INTERVAL, scan.deadline, instant(now.date(), 15, 0)):
+        return dict(audit, decision="REFRESH_OUTSIDE_SCAN")
+    initial = read_quote(scan.spot, "last_price", scan.through, scan.at)
+    fresh = read_quote(quotes.get(INDEX), "last_price", max(scan.through, now - MINUTE), now)
+    vix = read_quote(scan.vix, "last_price", max(scan.through, now - MINUTE), now)
+    side = idea.setup.side
     if (
-        not preopen
-        and position
-        and (timestamp(position["opened_at"]).date() < today or started >= day_time(started, 15, 15))
+        not compare(fresh, initial) or not vix or now - scan.chain.at > MINUTE
+        or not directional_prices(side, fresh.price, idea.setup.trigger)
+        or not directional_prices(side, fresh.price, idea.setup.invalidation)
+        or not directional_prices(side, fresh.price, idea.stop)
+        or option_window(scan.chain.grid, fresh.price, scan.mapping["strike_step"]) != idea.window
     ):
-        if position.get("strategy") == 147:
-            return {
-                "decision": "POSITION_CLOSED",
-                "position_action": close_position(state, started, "SESSION_EXIT"),
-            }
-        expiry_close = day_time(started, 15, 15)
-        try:
-            quote_row = api.quotes([INDEX]).get(INDEX)
-            reading = quote_value(
-                quote_row, "last_price", started.replace(second=0, microsecond=0), clock()
-            )
-        except FEED_ERRORS:
-            reading = None
-        # Process completed final-session minutes before the cutoff exit.
-        bars = []
-        if timestamp(position["opened_at"]).date() == today:
-            opens_at = day_time(started, 9, 15)
-            try:
-                bars = update_prices(state, api, opens_at, expiry_close, expiry_close, clock, {})
-            except FEED_ERRORS:
-                bars = parse_candles(state["minutes"], clock())
-        else:
-            opens_at = day_time(started, 9, 15)
-        bid_reading = cutoff_bid = None
-        if timestamp(position["opened_at"]).date() == today:
-            try:
-                key = position["instrument_key"]
-                observed = quote_value(api.quotes([key]).get(key), "bid", expiry_close - THREE, clock())
-                if observed:
-                    if observed[1] <= expiry_close:
-                        bid_reading = observed
-                    else:
-                        cutoff_bid = observed
-            except FEED_ERRORS:
-                pass
-        action = manage_live_position(
-            state, bars, reading, bid_reading, clock(), expiry_close, opens_at, cutoff_bid=cutoff_bid
-        )
-        result = {"decision": "POSITION_CLOSED", "position_action": action}
-        runner_stop = audit_runner_stop(position, bid_reading)
-        if runner_stop is not None:
-            result["runner_stop"] = runner_stop
-        return result
-    errors = {}
-    try:
-        bounds = api.bounds(today)
-    except FEED_ERRORS as exc:
-        if not state["session"]:
-            raise
-        bounds = tuple(timestamp(value) for value in state["session"])
-        errors["calendar"] = str(exc)
-    if not bounds:
-        if position and not preopen:
-            raise ProviderError("ACTIVE_POSITION_WITHOUT_VERIFIED_EXCHANGE_SESSION")
-        return {"decision": "NO_EXCHANGE_SESSION"}
-    opens, closes = bounds
-    state["session"] = [opens.isoformat(), closes.isoformat()]
-    deadline = min(day_time(started, 15, 15), closes)
-    if started >= deadline or (not preopen and started < opens - 25 * MINUTE):
-        if position and not preopen:
-            return {
-                "decision": "POSITION_CLOSED",
-                "position_action": close_position(state, started, "SESSION_EXIT"),
-            }
-        return {"decision": "OUTSIDE_SCAN_WINDOW"}
-    try:
-        expiry, contracts = api.contracts(today)
-    except FEED_ERRORS as exc:
-        expiry, contracts = None, []
-        errors["contracts"] = str(exc)
-    cached_map = state["map"]
-    map_missing = not cached_map or cached_map["expiry"] != expiry or not cached_map["levels"]
-    refresh_map = bool(
-        expiry
-        and map_missing
-        and (
-            preopen
-            or not state["map_attempt"]
-            or started - timestamp(state["map_attempt"]) >= 15 * MINUTE
-        )
+        return dict(audit, decision="REFRESH_INVALIDATES_SETUP")
+    ranked = []
+    for row in idea.options:
+        leg = row.legs(side)[0]
+        contract = leg.now
+        details = next(c for c in idea.diagnostics if c["strike"] == row.price)
+        lower = max(scan.through, now - MINUTE)
+        bid = read_quote(quotes.get(contract.key), "bid", lower, now)
+        ask = read_quote(quotes.get(contract.key), "ask", lower, now)
+        if not bid or not ask:
+            details["failures"].append("MISSING_FRESH_OPTION_QUOTE")
+            continue
+        # Require retained, executable expansion after the spread. The last
+        # chain trade is evidence of direction, never a floor for the ask.
+        if bid.price - leg.before.last <= ask.price - bid.price:
+            details["failures"].append("EXPANSION_NOT_EXECUTABLE")
+            continue
+        model, failure = price_risk(scan, idea, contract, fresh.price, bid.price, ask.price, vix.price, now, cost)
+        if model:
+            details.update(model)
+        if failure:
+            details["failures"].append(failure)
+            continue
+        ranked.append((details, contract, bid.price, ask.price))
+    if not ranked:
+        missing = {"MISSING_FRESH_OPTION_QUOTE", "MISSING_GREEKS_OR_VOLUME", "INVALID_GREEKS"}
+        incomplete = any(missing.intersection(x["failures"]) for x in idea.diagnostics)
+        return dict(audit, decision="INCOMPLETE_REFRESH" if incomplete else "QUOTE_OR_RISK_REJECTED")
+    details, option, bid, ask = max(
+        ranked, key=lambda item: (
+            item[0]["gap"], item[0]["relative_oi"], item[0]["fresh_oi"],
+            item[0]["rr"], -((item[3] - item[2]) / item[3]), item[1].volume,
+            side * item[1].delta,
+        ),
     )
-    if refresh_map:
-        state["map_attempt"] = started.isoformat()
-    if state["map"] and expiry and state["map"]["expiry"] != expiry:
-        state["map"] = None
+    position = {
+        "id": f"{scan.through.isoformat()}:{side}",
+        "strategy": 148, "opened_at": now.isoformat(), "monitored_through": scan.through.isoformat(),
+        "instrument_key": option.key, "instrument_type": option.leg, "expiry": scan.chain.expiry,
+        "strike": option.strike, "strike_price": option.strike, "lot_size": option.lot,
+        "side": side, "scenario": idea.setup.kind, "level": idea.setup.trigger,
+        "entry_spot": fresh.price, "entry_ask": ask, "premium_stop": round(ask - details["trail"], 2),
+        "stop": idea.stop, "stop_source": "LIVE_OI", "peak": ask, "trail": details["trail"],
+        "target": idea.targets[0], "target2": idea.targets[1], "reward_risk": details["rr"],
+        "iv": option.iv, "vix": vix.price, "fraction": 1.0, "target1_hit": False,
+        "structure_at": idea.setup.origin.isoformat(),
+    }
+    return dict(audit, decision="ENTRY", selected_position=position)
 
-    def load_map():
-        try:
-            return api.prior_map(today, expiry, contracts), None
-        except FEED_ERRORS as exc:
-            return None, str(exc)
 
-    def store_map(mapping, error):
-        if error:
-            errors["opening_map"] = error
-        elif mapping:
-            state["map"] = mapping
+# Provider and persistence boundary. Live and replay call decide() with the
+# same units, time ordering and contract identity checks.
+CHAIN_COLUMNS = (
+    "instrument_key", "strike", "side", "lot_size", "oi", "ltp", "bid", "ask",
+    "volume", "iv", "delta", "gamma", "theta",
+)
+FAILOVER_DECISIONS = {
+    "MISSING_OPENING_MAP_OR_CHAIN", "STALE_CHAIN_OR_DISPATCH", "STALE_SPOT_OR_VIX",
+    "INCOMPLETE_SEVEN_STRIKE_CHAIN", "MISSING_PREVIOUS_CHAIN", "UNMATCHED_OI_OR_PREMIUM",
+    "MISSING_COMPLETED_BAR", "PROVIDER_REFRESH_UNAVAILABLE", "REFRESH_INVALIDATES_SETUP", "INCOMPLETE_REFRESH",
+}
 
-    if preopen or started < opens:
-        if not expiry and "contracts" not in errors:
-            return {"decision": "NO_LISTED_NIFTY_EXPIRY", "selected_expiry": None, "errors": errors}
-        if refresh_map:
-            store_map(*load_map())
-        ready = state["map"] and state["map"]["levels"]
-        return {
-            "decision": "OPENING_MAP_SAVED" if ready else "OPENING_MAP_UNAVAILABLE",
-            "selected_expiry": expiry,
-            "opening_map": state["map"],
-            "errors": errors,
-        }
 
-    through = decision_close(opens, started)
+def quote_fields(row: dict) -> dict:
+    return {k: row[k] for k in ("timestamp", "last_price", "bid", "ask") if k in row}
 
-    def chain_snapshot():
-        chain = api.chain(expiry, contracts)
-        return oi_sample(chain, expiry, clock(), api.source)
 
-    decision_map = state["map"]
-    sample = None
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        map_future = pool.submit(load_map) if refresh_map else None
-        future = pool.submit(chain_snapshot) if expiry else None
-        bars = update_prices(state, api, opens, closes, through, clock, errors)
-        try:
-            index_quotes = api.quotes([INDEX, INDIA_VIX])
-            spot_quote = index_quotes.get(INDEX)
-            vix_quote = index_quotes.get(INDIA_VIX)
-        except FEED_ERRORS as exc:
-            vix_quote = None
-            errors["index_context_quote"] = str(exc)
-            try:
-                spot_quote = api.quotes([INDEX]).get(INDEX)
-            except FEED_ERRORS as spot_error:
-                spot_quote = None
-                errors["index_quote"] = str(spot_error)
-        if future:
-            try:
-                sample = future.result()
-            except FEED_ERRORS as exc:
-                errors["upstox_oi"] = str(exc)
-        position_before = position.copy() if position else None
-        option_bars = []
-        management = {"action": "NONE"}
-        if position:
-            key = position["instrument_key"]
-            if position.get("strategy") == 147:
-                try:
-                    option_bars = parse_candles(api.candles(key), clock())
-                except FEED_ERRORS as exc:
-                    errors["option_candles"] = str(exc)
-                    option_bars = []
-                management = manage_closes(state, bars, option_bars, through, clock(), deadline)
-            else:
-                try:
-                    bid = quote_value(api.quotes([key]).get(key), "bid", through, clock())
-                except FEED_ERRORS:
-                    bid = None
-                management = manage_live_position(
-                    state,
-                    bars,
-                    quote_value(spot_quote, "last_price", through, clock()),
-                    bid,
-                    clock(),
-                    deadline,
-                    opens,
-                )
-        entry_history = {
-            key: copy.deepcopy(state[key])
-            for key in ("last_strategy_exit", "direction_exits", "last_exit_slot", "last_entry_slot")
-            if key in state
-        }
-        if position and position.get("strategy") != 147:
-            result = {
-                "decision": "POSITION_OPEN" if state["position"] else "POSITION_CLOSED",
-                "position_action": management,
-            }
-        else:
-            result = entry_scan(
-                state,
-                bars,
-                opens,
-                through,
-                deadline,
-                contracts,
-                expiry,
-                sample,
-                spot_quote,
-                vix_quote,
-                api.quotes,
-                clock,
-                management,
-            )
-        result["replay"] = scan_record(
-            through, bars, option_bars, position_before, sample, contracts, spot_quote, vix_quote
-        )
-        result["replay"].update(
-            opens=opens.isoformat(),
-            deadline=deadline.isoformat(),
-            opening_map=decision_map,
-            entry_history=entry_history,
-        )
+class Feed:
+    """Verified contract directory, option chain, candle and level-one reads."""
+
+    def __init__(self, endpoint: str, token: str, source: str):
+        location = urlsplit(endpoint)
         if (
-            sample
-            and (not position_before or management["action"] == "EXIT")
-            and through > opens
-            and hasattr(api, "audit_quotes")
+            location.scheme != "https" or not location.hostname or location.username
+            or location.password or location.query or location.fragment
+            or not token or any(c in token for c in "\r\n")
         ):
-            capture = comparison_quotes(
-                api,
-                contracts,
-                spot_quote,
-                through,
-                min(deadline, through + THREE, day_time(started, 15, 0)),
-                clock,
-            )
-            if capture is not None:
-                result["replay"]["comparison_quotes"] = capture
-        if sample and snapshot_in_slot(sample, through):
-            remember_chain(state, sample)
-        if map_future:
-            store_map(*map_future.result())
-            result["map_recovered_for_next_scan"] = state["map"] is not decision_map
-    if state["position"] and clock() >= deadline:
-        result.update(
-            decision="POSITION_CLOSED", position_action=close_position(state, clock(), "SESSION_EXIT")
-        )
-    result["selected_expiry"] = expiry
-    result["chain_received_at"] = sample["received_at"] if sample else None
-    if result["decision"] == "NO_LISTED_NIFTY_EXPIRY" and "contracts" in errors:
-        result["decision"] = "CONTRACTS_UNAVAILABLE"
-    vix = quote_value(vix_quote, "last_price", through, clock())
-    result["india_vix"] = {"value": vix[0], "at": vix[1].isoformat()} if vix else None
-    result["map_session"] = decision_map["session"] if decision_map else None
-    result["map_status"] = (
-        "UNAVAILABLE"
-        if not decision_map or not decision_map["levels"]
-        else "PARTIAL"
-        if decision_map["missing"]
-        else "READY"
-    )
-    result["errors"] = errors
-    return result
-
-
-class LicensedNSE(MarketData):
-    """Operator-provided licensed NSE gateway with Upstox-compatible payloads."""
-
-    source = "NSE_LICENSED"
-
-    def __init__(self, endpoint, token):
-        from urllib.parse import urlsplit
-
-        url = urlsplit(endpoint)
-        if (
-            url.scheme != "https"
-            or not url.hostname
-            or url.username
-            or url.query
-            or url.fragment
-            or url.hostname.endswith("nseindia.com")
-        ):
-            raise ProviderError("INVALID_LICENSED_GATEWAY")
+            raise ScannerError(f"{source}_CONFIGURATION_INVALID")
         self.endpoint = endpoint.rstrip("/")
-        super().__init__(token)
+        self.token = token
+        self.source = source
 
+    def get(self, path: str, params: dict | None = None):
+        address = self.endpoint + path + (f"?{urlencode(params)}" if params else "")
+        request = Request(address, headers={
+            "Accept": "application/json", "Authorization": f"Bearer {self.token}",
+            "User-Agent": f"nifty-scanner/{VERSION}",
+        })
+        class NoRedirect(HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
 
-def run_market(state, api, preopen, clock=lambda: datetime.now(IST), backup=None):
-    # Stage mutations per provider. Never publish two sets of alerts on failover.
-    primary = copy.deepcopy(state)
-    try:
-        result = _run_market(primary, api, preopen, clock)
-    except FEED_ERRORS as exc:
-        if not backup:
-            raise
-        result = {"decision": "PRIMARY_UNAVAILABLE", "errors": {"primary": str(exc)}}
-    result["provider"] = api.source
-    retry = result["decision"] in {
-        "PRIMARY_UNAVAILABLE",
-        "CONTRACTS_UNAVAILABLE",
-        "MISSING_CHAIN",
-        "STALE_SPOT_OR_VIX",
-        "OPENING_MAP_UNAVAILABLE",
-        "INCOMPLETE_PREMIUM_OR_OI",
-        "POSITION_EVENT_UNRESOLVED",
-        "INCOMPLETE_SPOT_BAR",
-        "QUOTE_UNAVAILABLE",
-        "NO_LISTED_NIFTY_EXPIRY",
-        "NO_COMPARABLE_CHAIN",
-        "INCOMPLETE_STRIKE_GRID",
-    }
-    retry = retry or result["decision"] == "INCOMPLETE_ENTRY_FEED"
-    if retry and backup and result.get("position_action", {}).get("action") != "EXIT":
-        alternate = copy.deepcopy(state)
         try:
-            other = _run_market(alternate, backup, preopen, clock)
-        except FEED_ERRORS as exc:
-            result.setdefault("errors", {})["backup"] = str(exc)
-        else:
-            if other["decision"] not in (
-                "NO_EXCHANGE_SESSION",
-                "OUTSIDE_SCAN_WINDOW",
-                "MISSING_CHAIN",
-                "NO_LISTED_NIFTY_EXPIRY",
-                "CONTRACTS_UNAVAILABLE",
-                "STALE_SPOT_OR_VIX",
-                "INCOMPLETE_SPOT_BAR",
-                "INCOMPLETE_PREMIUM_OR_OI",
-                "INCOMPLETE_STRIKE_GRID",
-            ) and (
-                not state["position"]
-                or other.get("position_action", {}).get("action") in ("HOLD", "EXIT")
-            ):
-                for sample in primary["samples"][-1:]:
-                    if sample["received_at"].startswith(alternate["day"]):
-                        remember_chain(alternate, sample)
-                other.update(provider=backup.source, primary_failure=result["decision"])
-                if "replay" in result:
-                    other["primary_attempt"] = {
-                        "replay": result["replay"],
-                        "quote_check": result.get("quote_check"),
-                    }
-                primary, result = alternate, other
-    if result["decision"] == "PRIMARY_UNAVAILABLE":
-        raise ProviderError("ALL_PROVIDERS_UNAVAILABLE")
-    # Keep an independent baseline for one-run provider failures. The gateway
-    # must supply the same listed keys but OI deltas never cross providers.
-    if (
-        backup
-        and not preopen
-        and result["provider"] == api.source
-        and not retry
-        and result.get("chain_received_at")
-    ):
-        try:
-            at = timestamp(result["chain_received_at"])
-            expiry, contracts = backup.contracts(at.date())
-            if expiry and expiry == result.get("selected_expiry"):
-                standby = oi_sample(backup.chain(expiry, contracts), expiry, clock(), backup.source)
-                if snapshot_in_slot(standby, decision_close(timestamp(primary["session"][0]), at)):
-                    remember_chain(primary, standby)
-                    result["standby_chain"] = chain_record(standby, contracts)
-        except FEED_ERRORS as exc:
-            result.setdefault("errors", {})["standby"] = str(exc)
-    state.clear()
-    state.update(primary)
-    return result
+            with build_opener(NoRedirect()).open(request, timeout=7) as response:
+                data = json.load(response)
+        except HTTPError as error:
+            raise ScannerError(f"{self.source}_HTTP_{error.code}") from None
+        except (URLError, OSError, ValueError):
+            raise ScannerError(f"{self.source}_RESPONSE_UNAVAILABLE") from None
+        if not isinstance(data, dict) or data.get("status") != "success" or "data" not in data:
+            raise ScannerError(f"{self.source}_INVALID_RESPONSE")
+        return data["data"]
+
+    def session(self, day: date) -> tuple[datetime, datetime] | None:
+        sessions = self.get(f"/v2/market/timings/{day}")
+        matches = set()
+        for row in sessions:
+            if row.get("exchange") == "NFO":
+                opens, closes = map(timestamp, (row["start_time"], row["end_time"]))
+                if opens.date() == day and opens < closes:
+                    matches.add((opens, closes))
+        if len(matches) > 1:
+            raise ScannerError("MULTIPLE_NFO_SESSIONS")
+        return next(iter(matches), None)
+
+    def contracts(self, day: date) -> tuple[str, list[dict]]:
+        data = self.get("/v2/option/contract", {"instrument_key": INDEX})
+        rows = []
+        for row in data:
+            if row.get("underlying_key") != INDEX or row.get("instrument_type") not in LEGS:
+                continue
+            expiry = date.fromisoformat(row["expiry"])
+            strike, lot = optional(row.get("strike_price"), minimum=0.01), optional(row.get("lot_size"), minimum=1)
+            if expiry >= day and strike and lot and lot.is_integer() and row.get("instrument_key"):
+                rows.append({
+                    "expiry": expiry.isoformat(), "side": row["instrument_type"], "strike": strike,
+                    "lot_size": int(lot), "instrument_key": row["instrument_key"],
+                })
+        if not rows:
+            raise ScannerError("NO_LISTED_NIFTY_EXPIRY")
+        expiry = min(r["expiry"] for r in rows)
+        return expiry, [r for r in rows if r["expiry"] == expiry]
+
+    def chain(self, expiry: str, contracts: list[dict], clock: Callable[[], datetime]) -> dict:
+        listed = {r["instrument_key"]: r for r in contracts}
+        payload = self.get("/v2/option/chain", {"instrument_key": INDEX, "expiry_date": expiry})
+        rows, duplicates = {}, set()
+        for strike in payload:
+            if strike.get("underlying_key") != INDEX or strike.get("expiry") != expiry:
+                continue
+            for leg, field in (("CE", "call_options"), ("PE", "put_options")):
+                item = strike.get(field) or {}
+                key = item.get("instrument_key")
+                contract = listed.get(key)
+                if not contract or contract["side"] != leg or contract["strike"] != strike.get("strike_price"):
+                    continue
+                if key in rows:
+                    duplicates.add(key)
+                market, greeks = item.get("market_data") or {}, item.get("option_greeks") or {}
+                rows[key] = {
+                    **contract, "oi": optional(market.get("oi"), minimum=0), "ltp": optional(market.get("ltp"), minimum=0.01),
+                    "bid": optional(market.get("bid_price"), minimum=0.01),
+                    "ask": optional(market.get("ask_price"), minimum=0.01),
+                    "volume": optional(market.get("volume"), minimum=0),
+                    **{k: optional(greeks.get(k)) for k in ("iv", "delta", "theta", "gamma")},
+                }
+        if not rows:
+            raise ScannerError("EMPTY_CHAIN")
+        return {
+            "source": self.source, "expiry": expiry, "received_at": clock().isoformat(),
+            "columns": list(CHAIN_COLUMNS),
+            "rows": [[row[k] for k in CHAIN_COLUMNS] for key, row in rows.items() if key not in duplicates],
+        }
+
+    def quotes(self, keys: list[str]) -> dict:
+        data = self.get("/v2/market-quote/quotes", {"instrument_key": ",".join(dict.fromkeys(keys))})
+        result = {}
+        for row in data.values():
+            key = row.get("instrument_token")
+            if key not in keys or row.get("timestamp") is None:
+                continue
+            if key in {INDEX, VIX}:
+                price = optional(row.get("last_price"), minimum=0.01)
+                quote_data = {"last_price": price}
+            else:
+                depth = row.get("depth") or {}
+                quote_data = {
+                    label: optional(entries[0].get("price"), minimum=0.01) if entries else None
+                    for label, entries in (("bid", depth.get("buy")), ("ask", depth.get("sell")))
+                }
+            result[key] = {
+                name: value for name, value in {"timestamp": row["timestamp"], **quote_data}.items()
+                if value is not None
+            }
+        return result
+
+    def candles(self, key: str = INDEX) -> list:
+        data = self.get(f"/v3/historical-candle/intraday/{quote(key, safe='')}/minutes/1")
+        return data["candles"]
+
+    def historical(self, key: str, interval: str, first: date, last: date) -> list:
+        data = self.get(f"/v3/historical-candle/{quote(key, safe='')}/{interval}/{last}/{first}")
+        return data["candles"]
+
+    def previous_session(self, today: date) -> tuple[date, tuple[datetime, datetime]]:
+        # Search back through exchange-calendar observations. A week-long
+        # outage is treated as unavailable, not silently replaced by a date.
+        for offset in range(1, 8):
+            day = today - timedelta(days=offset)
+            if session := self.session(day):
+                return day, session
+        raise ScannerError("PRIOR_SESSION_UNAVAILABLE")
+
+    def opening_map(self, today: date, expiry: str, listed: list[dict]) -> dict:
+        prior_day, prior_session = self.previous_session(today)
+        candles = parse_bars(
+            self.historical(INDEX, "days/1", prior_day, prior_day), instant(today, 0, 0),
+        )
+        if not candles or candles[-1].start.date() != prior_day:
+            raise ScannerError("LATEST_PRIOR_INDEX_CANDLE_MISSING")
+        prior = candles[-1]
+        opens, closes = prior_session
+        grid = sorted({r["strike"] for r in listed})
+        step = min((b - a for a, b in zip(grid, grid[1:])), default=0)
+        if not step:
+            raise ScannerError("NO_STRIKE_INCREMENT")
+        center = grid.index(nearest(grid, prior.close))
+        # Keep the same pre-open strike coverage used in the recorded maps.
+        # The seven-strike window applies separately to intraday decisions.
+        reach = OPENING_REFERENCE_WING
+        band = set(grid[max(0, center - reach) : center + reach + 1])
+
+        def prior_oi(row: dict) -> tuple[dict, dict]:
+            points = {}
+            try:
+                candles = self.historical(row["instrument_key"], "minutes/1", prior_day, prior_day)
+                for bar in candles:
+                    at = timestamp(bar[0])
+                    if at in (opens, closes - MINUTE) and len(bar) > 6:
+                        oi = optional(bar[6], minimum=0)
+                        if oi is not None:
+                            if at in points and oi != points[at]:
+                                raise ScannerError("INCONSISTENT_PRIOR_OI")
+                            points[at] = oi
+            except (ScannerError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+                return row, {}
+            return row, points
+
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            data = list(workers.map(prior_oi, [r for r in listed if r["strike"] in band]))
+        levels, missing = [], []
+        closing_oi = {
+            (row["strike"], row["side"]): values[closes - MINUTE]
+            for row, values in data if closes - MINUTE in values
+        }
+        for leg, role in (("CE", "RESISTANCE"), ("PE", "SUPPORT")):
+            available = []
+            for row, values in data:
+                if row["side"] != leg:
+                    continue
+                end, start = values.get(closes - MINUTE), values.get(opens)
+                if end is None:
+                    missing.append({"strike": row["strike"], "side": leg})
+                elif end > 0:
+                    available.append({
+                        "price": row["strike"], "side": leg, "role": role, "opening_oi": start,
+                        "closing_oi": end, "change": end - start if start is not None else None,
+                    })
+            if not available:
+                raise ScannerError("PRIOR_OPTION_OI_UNAVAILABLE")
+            primary = sorted(available, key=lambda x: (-x["closing_oi"], abs(x["price"] - prior.close), x["price"]))[:2]
+            for level in available:
+                neighbor = any(abs(grid.index(level["price"]) - grid.index(p["price"])) == 1 for p in primary)
+                if level in primary or neighbor and (level["change"] or 0) > 0:
+                    levels.append(dict(level, label=f"{leg}_{level['price']:g}"))
+        nearby = []
+        for price in grid[max(0, center - 2) : center + 3]:
+            call, put = (closing_oi.get((price, leg)) for leg in LEGS)
+            if call is None or put is None or call == put:
+                continue
+            support = put > call
+            if (support and price < prior.close) or (not support and price > prior.close):
+                nearby.append({
+                    "price": price, "role": "SUPPORT" if support else "RESISTANCE",
+                    "side": "PE" if support else "CE", "closing_oi": max(call, put),
+                    "opposite_closing_oi": min(call, put),
+                })
+        return {
+            "session": prior_day.isoformat(), "expiry": expiry, "prior": prior.serialize(),
+            "strike_step": step, "levels": levels, "nearby_levels": nearby, "missing": missing,
+        }
 
 
-def remember_chain(state, sample):
-    all_samples = state["samples"]
-    source = sample.get("source", "UPSTOX")
-    all_samples[:] = [
-        row
-        for row in all_samples
-        if (row.get("source", "UPSTOX"), row["received_at"]) != (source, sample["received_at"])
-    ]
-    # Full chain fields are persisted once per scan in the audit, outside
-    # the rolling cache copied into memory for each provider.
-    all_samples.append({key: value for key, value in sample.items() if key != "quotes"})
+def queue(state: dict, kind: str, position: dict, at: datetime, reason: str, **details) -> None:
+    identifier = f"{kind}:{position['id']}"
+    if kind == "SL_REVISED":
+        identifier += f":{details['observed_at']}"
+    key = sha256(identifier.encode()).hexdigest()[:24]
+    if all(event["id"] != key for event in state["outbox"]):
+        state["outbox"].append({
+            "id": key, "kind": kind, "reason": reason, "created_at": at.isoformat(),
+            "position": copy.deepcopy(position), "status": "PENDING", **details,
+        })
 
 
-def save(path: Path, state: dict):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix=".v145-", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(state, stream, allow_nan=False, sort_keys=True, separators=(",", ":"))
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(parent)
-        finally:
-            os.close(parent)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+def close_position(state: dict, at: datetime, reason: str, **details) -> dict:
+    position = state["position"]
+    queue(state, "EXIT", position, at, reason, **details)
+    state["position"] = None
+    state.setdefault("redesign_direction_exits", {})[str(position["side"])] = details.get(
+        "observed_at", at.isoformat(),
+    )
+    return {"action": "EXIT", "reason": reason, "position_id": position["id"], **details}
+
+
+def manage(
+    state: dict, spot: list[Bar], premium: list[Bar], through: datetime, at: datetime,
+    deadline: datetime,
+) -> dict:
+    position = state["position"]
+    if not position:
+        return {"action": "NONE"}
+    if at >= deadline or timestamp(position["opened_at"]).date() != at.date():
+        return close_position(state, at, "SESSION_EXIT")
+    if position.get("strategy") not in (147, 148):
+        raise ScannerError("OLDER_POSITION_REQUIRES_HANDOFF")
+    spots = {b.start + MINUTE: b.close for b in spot}
+    prices = {b.start + MINUTE: b.close for b in premium if b.volume > 0}
+    seen = timestamp(position["monitored_through"])
+    side = int(position["side"])
+    while seen + INTERVAL <= through:
+        slot = seen + INTERVAL
+        value, price = spots.get(slot), prices.get(slot)
+        if not value or not price:
+            # An unavailable side does not hide an observed protective exit.
+            for observed in dict.fromkeys((slot, through)):
+                value, price = spots.get(observed), prices.get(observed)
+                reason = exit_reason(position, side, value, price)
+                if reason:
+                    return close_position(state, at, reason, observed_at=observed.isoformat(),
+                                          spot=value, premium=price, gap_from=slot.isoformat())
+            return {"action": "DATA_GAP", "missing_at": slot.isoformat()}
+        evidence = {"observed_at": slot.isoformat(), "spot": value, "premium": price}
+        reason = exit_reason(position, side, value, price)
+        if reason:
+            return close_position(state, at, reason, **evidence)
+        prior_stop = position["premium_stop"]
+        position["peak"] = max(position["peak"], price)
+        position["premium_stop"] = max(prior_stop, round(position["peak"] - position["trail"], 2))
+        position["monitored_through"] = slot.isoformat()
+        if side * (value - position["target"]) >= 0 and not position["target1_hit"]:
+            position.update(target1_hit=True, target2_active_at=slot.isoformat(), fraction=0.5)
+            queue(state, "T1", position, at, "FIRST_OBJECTIVE", **evidence)
+        elif position["premium_stop"] > prior_stop and slot == through:
+            queue(state, "SL_REVISED", position, at, "PREMIUM_TRAIL", **evidence)
+        seen = slot
+    return {"action": "HOLD", "stop": position["premium_stop"], "fraction": position["fraction"]}
+
+
+def exit_reason(position: dict, side: int, spot: float | None, premium: float | None) -> str | None:
+    if premium is not None and premium <= position["premium_stop"]:
+        return "PREMIUM_STOP"
+    if spot is not None:
+        if side * (spot - position["stop"]) <= 0:
+            return "STRUCTURAL_STOP"
+        if side * (spot - position["target2"]) >= 0:
+            return "T2_REACHED"
+    return None
 
 
 def load(path: Path, today: date) -> dict:
     if not path.exists():
-        for predecessor in (144, 143):
-            previous = path.with_name(path.name.replace("v145", f"v{predecessor}"))
-            if previous == path or not previous.exists():
-                continue
-            with previous.open(encoding="utf-8") as stream:
-                state = json.load(stream)
-            fields = set(new_state(today)) - {"setup_watches"}
-            if predecessor == 143:
-                fields -= {"last_v144_setup", "last_v144_exit"}
-            if (
-                not isinstance(state, dict)
-                or state.get("version") != f"{predecessor}.0.0"
-                or not fields <= state.keys()
-            ):
-                raise ScannerError(f"INVALID_V{predecessor}_HANDOFF_STATE")
-            state["version"] = STATE_VERSION
-            state.setdefault("last_v144_setup", None)
-            state.setdefault("last_v144_exit", None)
-            state.setdefault("setup_watches", {})
-            return state
-        return new_state(today)
-    with path.open(encoding="utf-8") as stream:
-        state = json.load(stream)
-    if (
-        not isinstance(state, dict)
-        or state.get("version") != STATE_VERSION
-        or not (new_state(today).keys() - {"setup_watches"} <= state.keys())
-        or not isinstance(state.get("setup_watches", {}), dict)
-    ):
-        raise ScannerError("INVALID_V145_STATE")
-    state.setdefault("setup_watches", {})
+        return {"version": STATE_SCHEMA, "day": today.isoformat(), "position": None, "outbox": []}
+    state = json.loads(path.read_text())
+    if state.get("version") != STATE_SCHEMA or any(k not in state for k in ("day", "position", "outbox")):
+        raise ScannerError("STATE_SCHEMA_OR_FIELDS_INVALID")
+    if state["day"] != today.isoformat():
+        # Preserve open positions, unresolved alerts, and the saved pre-open
+        # map when it was created for this session.
+        for name in ("redesign_chains", "redesign_spot", "redesign_last_slot", "redesign_direction_exits"):
+            state.pop(name, None)
+        state["day"] = today.isoformat()
+        state["outbox"] = [r for r in state["outbox"] if r["status"] not in {"SENT", "EXPIRED"}]
     return state
 
 
-def claim(state: dict, token: str, now: datetime):
-    for item in state["outbox"]:
-        if item["status"] not in ("PENDING", "CLAIMED") or item.get("attempted_at"):
-            continue
-        if item["kind"] == "ENTRY":
-            current = state["position"]
-            if (
-                not current
-                or current["id"] != item["position"]["id"]
-                or now >= day_time(now, 15, 0)
-                or now - timestamp(item["created_at"]) > THREE
-            ):
-                item["status"] = "EXPIRED"
-                continue
-        item.update(status="CLAIMED", claim=token)
+def save(path: Path, state: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path_temp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix=f".{path.name}.", delete=False) as file:
+            path_temp = Path(file.name)
+            json.dump(state, file, separators=(",", ":"), allow_nan=False)
+            file.flush()
+            os.fsync(file.fileno())
+        path_temp.replace(path)
+    finally:
+        if path_temp is not None:
+            path_temp.unlink(missing_ok=True)
 
 
-def format_alert(item):
-    position = item["position"]
-    contract = f"{position['strike']:g} {position['instrument_type']}"
-    event_at = timestamp(item.get("observed_at", item["created_at"]))
-    reason = item["reason"]
-    kind = item["kind"]
-    if reason in {"T2_REACHED", "SECOND_OBJECTIVE"}:
-        kind = "T2"
-    elif reason in {
-        "PREMIUM_STOP",
-        "SPOT_STOP",
-        "STRUCTURAL_STOP",
-        "LATER_VERIFIED_SPOT_STOP",
-        "LATER_VERIFIED_PREMIUM_STOP",
-    }:
-        kind = "SL"
-    heading, price_label = {
-        "ENTRY": ("ENTRY", "Strike Price"),
-        "T1": ("Target T1", "Strike Price at T1"),
-        "T2": ("Target T2", "Strike Price at T2"),
-        "T2_REVISED": ("T2 Revised", "Strike Price at Revision"),
-        "SL_REVISED": ("SL Revised", "Strike Price at Revision"),
-        "SL": ("SL HIT", "Strike Price at SL"),
-        "EXIT": ("EXIT", "Strike Price at Exit"),
-    }[kind]
-    quote = item.get("option_quote") or {}
-    premium = quote.get("price")
-    quote_at = quote.get("at")
-    if premium is None and kind == "ENTRY":
-        premium = position.get("entry_ask")
-    if not quote and kind == "T1" and "option_quote" not in item:
-        premium = position.get("premium_anchor")
-        quote_at = position.get("premium_anchor_at")
-
-    def level(value):
-        return f"{value:,.2f}" if value is not None else "Unavailable"
-
-    spot = position["entry_spot"] if kind == "ENTRY" else item.get("spot")
-    subject = f"{heading} | {contract} | {level(premium)} | {event_at:%H:%M}"
-    lines = [
-        f"Strike Selected: {contract}",
-        f"{price_label}: {level(premium)}",
-        f"Nifty Spot Level: {level(spot)}",
-    ]
-    if kind in {"ENTRY", "T1", "T2"}:
-        target2 = level(position.get("target2"))
-        if (
-            position.get("strategy") != 147
-            and position.get("target2") is not None
-            and not position.get("target2_active_at")
-            and kind != "T2"
-        ):
-            target2 += " (proposed)"
-        lines.extend(
-            [
-                f"Nifty T1 Target Level: {level(position.get('target'))}",
-                f"Nifty T2 Target Level: {target2}",
-            ]
-        )
-    if kind in {"ENTRY", "T1"}:
-        initial = position.get("initial_spot_stop", position.get("stop"))
-        lines.append(f"Initial SL Nifty Level: {level(initial)}")
-    if position.get("strategy") == 147:
-        if kind in ("ENTRY", "T1", "SL_REVISED"):
-            lines.append(
-                f"Premium SL {level(position['premium_stop'])} | Trail {position['trail']:.2f} points"
-            )
-        if kind == "ENTRY":
-            lines.append(
-                f"India VIX {position['vix']:.2f} | IV {position['iv']:.2f}% | Estimated remaining move ±{position['remaining_move']:.1f} points"
-            )
-        elif kind == "T1":
-            lines.append("Book 50%. T2 active immediately.")
-        elif kind == "T2":
-            lines.append("Exit entire remaining position.")
-        elif kind in ("EXIT", "SL"):
-            lines.append(reason.replace("_", " "))
-        if item.get("pending_interval"):
-            lines.append("Missing earlier close. Verify position manually.")
-        return subject, "\n".join(lines)
-    if kind == "T1":
-        stop = position.get("premium_stop")
-        if stop is None:
-            adjustment = f"Pending fresh bid. Active NIFTY spot SL {level(position.get('stop'))}."
-        else:
-            adjustment = f"{level(stop)} option premium"
-            if position.get("premium_anchor_at"):
-                anchor = timestamp(position["premium_anchor_at"])
-                adjustment += f", active from {anchor:%H:%M:%S} IST"
-        lines.append(f"Adjust SL Level for T2: {adjustment}")
-        lines.append("Position trimmed to 50%.")
-        lines.append(
-            f"Runner protection: {RUNNER_PREMIUM_RISK:g} points below the highest fresh bid after T1."
-        )
-    elif kind == "T2":
-        lines.append("Adjust SL Nifty Level: Position closed at T2.")
-    elif kind == "SL_REVISED":
-        adjustment = item["spot_stop_adjustment"]
-        lines.extend(
-            [
-                f"Previous Nifty SL Level: {level(adjustment['previous_stop'])}",
-                f"Revised Nifty SL Level: {level(adjustment['stop'])}",
-                "Reason for Revision: Tightened after the next completed 3-minute NIFTY candle.",
-            ]
-        )
-    elif kind == "T2_REVISED":
-        adjustment = item["target2_adjustment"]
-        new_t2 = adjustment["new_t2"]
-        side = position["side"]
-        boundary = new_t2 - side * TARGET_RADIUS
-        comparison = "at or above" if side > 0 else "at or below"
-        stop = position.get("premium_stop")
-        active_stop = (
-            f"{level(stop)} option premium"
-            if stop is not None
-            else f"{level(position.get('stop'))} NIFTY spot"
-        )
-        explanation = (
-            "Two consecutive supportive OI comparisons"
-            if reason == "PERSISTENT_T2_OI"
-            else "Nearer spot obstacle with supportive OI"
-        )
-        lines.extend(
-            [
-                f"Previous Nifty T2 Target Level: {level(adjustment['previous_t2'])}",
-                f"Revised Nifty T2 Target Level: {level(new_t2)}",
-                f"T2 Alert Threshold: {comparison} {level(boundary)}",
-                f"Active Runner SL: {active_stop}",
-                f"Reason for Revision: {explanation}. Remaining spot RR {adjustment['remaining_spot_rr']:.2f}.",
-            ]
-        )
-    elif kind in {"SL", "EXIT"}:
-        lines.append(f"REASON FOR EXIT: {reason.replace('_', ' ').title()}")
-        if "PREMIUM_STOP" in reason and position.get("premium_stop") is not None:
-            lines.append(f"Runner SL Trigger: {level(position['premium_stop'])} option premium.")
-        elif reason in {"SPOT_STOP", "LATER_VERIFIED_SPOT_STOP"}:
-            lines.append(f"Nifty SL Trigger: {level(position['stop'])}")
-    if quote_at and timestamp(quote_at) != event_at:
-        lines.append(f"Strike Price Observation Time: {timestamp(quote_at):%H:%M:%S} IST")
-    if item.get("spot_observed_at") and item["spot_observed_at"] != item.get("observed_at"):
-        lines.append(f"Nifty Spot Observation Time: {timestamp(item['spot_observed_at']):%H:%M:%S} IST")
-    if item.get("pending_interval"):
-        lines.append("The earlier target and stop order could not be verified.")
-    return subject, "\n".join(lines)
+def quote_snapshot(feed: Feed, keys: list[str], clock: Callable[[], datetime]) -> tuple[dict, datetime]:
+    try:
+        raw = feed.quotes(keys)
+    except (ScannerError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+        raise ScannerError("PROVIDER_REFRESH_UNAVAILABLE") from None
+    return {key: quote_fields(row) for key, row in raw.items()}, clock()
 
 
-def deliver(state: dict, path: Path, token: str) -> int:
-    pending = [
-        item
-        for item in state["outbox"]
-        if item["status"] == "DELIVERY_UNCERTAIN"
-        and item.get("claim") == token
-        and item.get("smtp_stage") == "ARMED_NO_NETWORK"
-    ]
-    if not pending:
-        return 0
-    sender, recipient, password = (
-        os.environ.get(name) for name in ("EMAIL_SENDER", "EMAIL_RECEIVER", "EMAIL_PASSWORD")
-    )
-    if not sender or not recipient or not password:
-        raise ScannerError("SMTP_CREDENTIALS_MISSING")
-    username = os.environ.get("EMAIL_USERNAME") or sender
-    uncertain = False
-    for item in pending:
-        message = EmailMessage()
-        message["From"], message["To"] = sender, recipient
-        message["Message-ID"] = f"<{item['id']}@{sender.rsplit('@', 1)[-1]}>"
-        subject, body = format_alert(item)
-        message["Subject"] = subject
-        message.set_content(body)
-        item["smtp_stage"] = "LOCAL_SEND_STARTED"
-        save(path, state)
-        try:
-            with smtplib.SMTP_SSL(
-                "smtp.gmail.com", 465, timeout=20, context=ssl.create_default_context()
-            ) as smtp:
-                smtp.login(username, password)
-                failed = smtp.send_message(message)
-                if failed:
-                    raise smtplib.SMTPRecipientsRefused(failed)
-        except (OSError, smtplib.SMTPException) as exc:
-            item["smtp_error_type"] = type(exc).__name__
-            uncertain = True
-        else:
-            item.update(
-                status="SENT",
-                smtp_stage="ACCEPTED_BY_SMTP",
-                sent_at=datetime.now(IST).isoformat(),
-            )
-        save(path, state)
-    return int(uncertain)
+def select_provider_map(state, feed, day, expiry, listed):
+    mapping = state.get("map")
+    if mapping and mapping.get("levels") and mapping.get("expiry") == expiry:
+        prepared_for = state.get("redesign_map_for")
+        if prepared_for == day.isoformat():
+            return mapping
+        if prepared_for is None and mapping.get("session") == feed.previous_session(day)[0].isoformat():
+            state["redesign_map_for"] = day.isoformat()
+            return mapping
+    mapping = feed.opening_map(day, expiry, listed)
+    state.update(map=mapping, redesign_map_for=day.isoformat())
+    return mapping
 
 
-def day_review(log, state, now):
-    """Post-session diagnostic only. Never feed later outcomes back into selection."""
-    from collections import Counter
-
-    reasons = Counter()
-    missed = []
-    invalid = 0
-    if not log.exists():
-        return {"status": "NO_AUDIT"}
-    closes = [(timestamp(b[0]) + MINUTE, b[4]) for b in state["minutes"]]
-    with log.open() as stream:
-        for line in stream:
-            try:
-                record = json.loads(line)
-            except ValueError:
-                invalid += 1
-                continue
-            if record.get("end_of_day") or record.get("decision") == "ENTRY":
-                continue
-            reasons[record.get("next_setup_decision", record["decision"])] += 1
-            for check in record.get("setup_checks", []):
-                if not check.get("objectives"):
-                    continue
-                sig = check["signal"]
-                target = check["objectives"][0][0]
-                start = timestamp(record.get("chain_received_at") or record["at"])
-                for at, spot in closes:
-                    if at <= start or at > day_time(now, 15, 15):
-                        continue
-                    if sig["side"] * (spot - sig["invalidation"]) <= 0:
-                        break
-                    if sig["side"] * (spot - target) >= 0:
-                        missed.append(
-                            dict(
-                                signal=sig["id"],
-                                level=sig["level"],
-                                target=target,
-                                observed=at.isoformat(),
-                                reason=check["decision"],
-                            )
-                        )
-                        break
+def compact_chain(capture: dict) -> dict:
+    fields = ("instrument_key", "strike", "side", "lot_size", "oi", "ltp")
+    indexes = [capture["columns"].index(field) for field in fields]
     return {
-        "reasons": dict(reasons),
-        "invalid_lines": invalid,
-        "rejected_then_spot_t1_before_invalidation": missed,
-        "scope": "Available later minute closes only. No premium stop or execution inferred.",
+        **{key: capture[key] for key in ("source", "expiry", "received_at")},
+        "columns": list(fields),
+        "rows": [[row[i] for i in indexes] for row in capture["rows"]],
     }
 
 
-def main(argv=None) -> int:
+def inherited_baseline(state: dict, source: str, expiry: str, listed: list[dict], through: datetime) -> list[Chain]:
+    directory = {row["instrument_key"]: row for row in listed}
+    history = []
+    for sample in state.get("samples", ()):
+        if sample.get("source", "UPSTOX") != source or sample["expiry"] != expiry:
+            continue
+        at = timestamp(sample["received_at"])
+        if at.date() != through.date() or at >= through:
+            continue
+        rows = []
+        for label, (key, oi) in sample["legs"].items():
+            if key in directory:
+                rows.append({**directory[key], "oi": oi, "ltp": sample.get("premiums", {}).get(label)})
+        history.append(Chain.read({"source": source, "expiry": expiry, "received_at": at.isoformat(), "rows": rows}))
+    return history
+
+
+def live_frame(
+    state: dict, feed: Feed, opens: datetime, closes: datetime, through: datetime,
+    day: date, clock: Callable[[], datetime], allow_entry: bool, cost: float,
+) -> dict:
+    expiry, listed = feed.contracts(day)
+    mapping = select_provider_map(state, feed, day, expiry, listed)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        candles = pool.submit(feed.candles, INDEX)
+        capture = pool.submit(feed.chain, expiry, listed, clock)
+        indices = pool.submit(quote_snapshot, feed, [INDEX, VIX], clock)
+        raw, chain_record = candles.result(), capture.result()
+        index_quotes, _ = indices.result()
+    bars = parse_bars(raw, through, opens)
+    chain = Chain.read(chain_record)
+    source_rows = state.setdefault("redesign_chains", {}).setdefault(feed.source, [])
+    history = [Chain.read(item) for item in source_rows if timestamp(item["received_at"]) < through]
+    history.extend(
+        sample for sample in inherited_baseline(state, feed.source, expiry, listed, through)
+        if not history or sample.at < history[0].at
+    )
+    at = clock()
+    spot, vix = (index_quotes.get(name) for name in (INDEX, VIX))
+    previous_spot = state.setdefault("redesign_spot", {}).get(feed.source)
+    scan = Scan(
+        at, through, opens, min(closes, instant(day, 15, 15)), bars, mapping, spot, vix,
+        chain, history, previous_spot,
+    )
+    if through <= chain.at < through + INTERVAL:
+        # Keep the first accepted snapshot per slot as the fresh-OI baseline.
+        if not source_rows or timestamp(source_rows[-1]["received_at"]) < through:
+            source_rows.append(compact_chain(chain_record))
+            if quoted_spot := read_quote(spot, "last_price", through, at):
+                state["redesign_spot"][feed.source] = quoted_spot.price
+    if allow_entry:
+        decision = decide(scan, lambda keys: quote_snapshot(feed, keys, clock), cost)
+    else:
+        decision = {"decision": "POSITION_OPEN" if state["position"] else "POSITION_EXIT_RECONCILIATION"}
+    decision["replay"] = {
+        "opens": opens.isoformat(), "through": through.isoformat(), "decision_at": at.isoformat(),
+        "deadline": scan.deadline.isoformat(), "opening_map": mapping,
+        "chain": chain_record, "spot": spot, "india_vix": vix,
+        "spot_minutes": [b.serialize() for b in bars], "previous_spot": previous_spot,
+    }
+    if allow_entry and through < instant(day, 15, 0) and (current := read_quote(spot, "last_price", through, at)):
+        window = option_window(chain.grid, current.price, mapping["strike_step"])
+        if window and clock() < through + INTERVAL:
+            comparison_keys = [
+                chain.legs[(strike, leg)].key
+                for side, leg in ((1, "CE"), (-1, "PE")) for strike in itm(window, side)
+            ]
+            try:
+                captured, captured_at = quote_snapshot(feed, [INDEX, *comparison_keys], clock)
+                if captured_at < through + INTERVAL:
+                    decision["replay"]["comparison_quotes"] = {
+                        "received_at": captured_at.isoformat(), "quotes": captured, "within_slot": True,
+                    }
+            except ScannerError as error:
+                decision["replay"]["comparison_error"] = str(error)
+    return decision
+
+
+def get_feeds() -> list[Feed]:
+    feeds = []
+    token = os.environ.get("UPSTOX_ANALYTICS_TOKEN")
+    if token:
+        feeds.append(Feed("https://api.upstox.com", token, "UPSTOX"))
+    endpoint, token = os.environ.get("NSE_GATEWAY_URL"), os.environ.get("NSE_GATEWAY_TOKEN")
+    if endpoint and token:
+        feeds.append(Feed(endpoint, token, "NSE_LICENSED"))
+    if not feeds:
+        raise ScannerError("MARKET_DATA_PROVIDER_NOT_CONFIGURED")
+    return feeds
+
+
+def live(state: dict, preopen: bool, clock: Callable[[], datetime], cost: float) -> dict:
+    start = clock()
+    day = start.date()
+    if state["position"] and (start >= instant(day, 15, 15) or timestamp(state["position"]["opened_at"]).date() != day):
+        return {"decision": "POSITION_CLOSED", "position_action": close_position(state, start, "SESSION_EXIT")}
+    if not preopen and start >= instant(day, 15, 15):
+        return {"decision": "SESSION_ENDED"}
+    feeds = get_feeds()
+    errors = {}
+    session = None
+    calendar_known = False
+    for feed in feeds:
+        try:
+            session = feed.session(day)
+            calendar_known = True
+            if session:
+                break
+        except (ScannerError, ValueError, KeyError, TypeError) as error:
+            errors[feed.source] = str(error)
+    if not session:
+        return {"decision": "NO_EXCHANGE_SESSION" if calendar_known else "CALENDAR_UNAVAILABLE", "errors": errors}
+    opens, closes = session
+    if preopen:
+        for feed in feeds:
+            try:
+                expiry, listed = feed.contracts(day)
+                mapping = select_provider_map(state, feed, day, expiry, listed)
+                return {"decision": "OPENING_MAP_SAVED", "provider": feed.source, "opening_map": mapping}
+            except (ScannerError, ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
+                errors[feed.source] = str(error)
+        return {"decision": "OPENING_MAP_UNAVAILABLE", "errors": errors}
+    if not opens <= start < closes:
+        return {"decision": "OUTSIDE_SESSION", "errors": errors}
+    through = opens + (start - opens) // INTERVAL * INTERVAL
+    if state.get("redesign_last_slot", "") >= through.isoformat():
+        return {"decision": "DUPLICATE_SCAN", "through": through.isoformat()}
+
+    prior_position = copy.deepcopy(state["position"])
+    management = {"action": "NONE"}
+    observed_closes = []
+    if prior_position:
+        for feed in feeds:
+            try:
+                bars = parse_bars(feed.candles(INDEX), through, opens)
+                option_bars = parse_bars(feed.candles(prior_position["instrument_key"]), through, opens)
+                management = manage(state, bars, option_bars, through, clock(), min(closes, instant(day, 15, 15)))
+                observed_closes = [
+                    {"at": (b.start + MINUTE).isoformat(), "close": b.close, "volume": b.volume}
+                    for b in option_bars if b.start + MINUTE > timestamp(prior_position["monitored_through"])
+                ]
+                if management["action"] != "DATA_GAP":
+                    break
+            except (ScannerError, ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
+                errors[f"{feed.source}_management"] = str(error)
+                management = {"action": "DATA_GAP"}
+    allow_entry = not state["position"] and (
+        management["action"] != "EXIT" or management.get("observed_at") == through.isoformat()
+        and not management.get("gap_from")
+    )
+    selected, attempts = None, []
+    # Keep both providers' observations current. Their OI baselines are
+    # isolated by source and cannot be spliced during failover.
+    for feed in feeds:
+        try:
+            result = live_frame(state, feed, opens, closes, through, day, clock, allow_entry and selected is None, cost)
+        except (ScannerError, ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
+            errors[feed.source] = str(error)
+            continue
+        result["provider"] = feed.source
+        attempts.append(result)
+        if selected is None and result["decision"] not in FAILOVER_DECISIONS:
+            selected = result
+    result = selected or (attempts[-1] if attempts else {"decision": "MARKET_DATA_UNAVAILABLE"})
+    if position := result.get("selected_position"):
+        # Repeat entry after a stop requires a new structure, and a same-slot
+        # exit can be followed only by an independent opposite break.
+        direction = str(position["side"])
+        exit_at = (state.get("redesign_direction_exits") or {}).get(direction) or (
+            state.get("direction_exits") or {}
+        ).get(direction)
+        same_slot_side = management["action"] == "EXIT" and position["side"] == prior_position["side"]
+        if same_slot_side or exit_at and position["structure_at"] <= exit_at:
+            result.pop("selected_position")
+            result["decision"] = "FRESH_STRUCTURE_REQUIRED"
+        else:
+            state["position"] = position
+            queue(state, "ENTRY", position, clock(), position["scenario"])
+    if management["action"] == "DATA_GAP":
+        result["decision"] = "POSITION_EVENT_UNRESOLVED"
+    elif management["action"] == "EXIT" and result["decision"] != "ENTRY":
+        result["next_setup_decision"] = result["decision"]
+        result["decision"] = "POSITION_CLOSED"
+    if result["decision"] not in FAILOVER_DECISIONS | {"MARKET_DATA_UNAVAILABLE", "POSITION_EVENT_UNRESOLVED"}:
+        state["redesign_last_slot"] = through.isoformat()
+    if "replay" in result:
+        result["replay"].update(position_before=prior_position, position_closes=observed_closes)
+    return {
+        **result, "position_action": management, "errors": errors,
+        "provider_attempts": [attempt for attempt in attempts if attempt is not result],
+    }
+
+
+def stage_alerts(state: dict, token: str, now: datetime, arm: bool) -> int:
+    count = 0
+    for item in state["outbox"]:
+        if arm:
+            if item.get("status") == "CLAIMED" and item.get("claim") == token:
+                item.update(
+                    status="DELIVERY_UNCERTAIN", attempted_at=now.isoformat(),
+                    smtp_stage="ARMED_NO_NETWORK",
+                )
+                count += 1
+            continue
+        if item.get("status") not in ("PENDING", "CLAIMED") or item.get("attempted_at"):
+            continue
+        if item.get("kind") == "ENTRY" and (
+            not state["position"] or state["position"]["id"] != item["position"]["id"]
+            or now >= instant(now.date(), 15, 0)
+            or now - timestamp(item["created_at"]) > INTERVAL
+        ):
+            item["status"] = "EXPIRED"
+            continue
+        item.update(status="CLAIMED", claim=token)
+        count += 1
+    return count
+
+
+def delivery_message(item: dict, sender: str, recipient: str) -> EmailMessage:
+    p = item["position"]
+    fields = (
+        ("Spot at entry", "entry_spot"), ("Entry ask", "entry_ask"),
+        ("Spot stop", "stop"), ("Premium stop", "premium_stop"),
+        ("Spot T1", "target"), ("Spot T2", "target2"), ("Net reward to risk", "reward_risk"),
+        ("India VIX", "vix"), ("Option IV", "iv"), ("Remaining fraction", "fraction"),
+    )
+    lines = [item["kind"], item["reason"], f"Position {p['id']}", f"Expiry {p.get('expiry', 'unavailable')}"]
+    lines.extend(f"{label} {p[field]}" for label, field in fields if field in p)
+    lines.extend(f"{name} {item[name]}" for name in ("observed_at", "spot", "premium") if name in item)
+    message = EmailMessage()
+    message["From"], message["To"] = sender, recipient
+    message["Message-ID"] = f"<{item['id']}@{sender.rsplit('@', 1)[-1]}>"
+    message["Subject"] = f"NIFTY {p['strike']:g} {p['instrument_type']} {item['kind']}"
+    message.set_content("\n".join(lines))
+    return message
+
+
+def deliver(state: dict, path: Path, token: str) -> int:
+    ready = [
+        item for item in state["outbox"]
+        if item.get("claim") == token and item.get("status") == "DELIVERY_UNCERTAIN"
+        and item.get("smtp_stage") == "ARMED_NO_NETWORK"
+    ]
+    if not ready:
+        return 0
+    sender, recipient, secret = (
+        os.environ.get(name) for name in ("EMAIL_SENDER", "EMAIL_RECEIVER", "EMAIL_PASSWORD")
+    )
+    if not all((sender, recipient, secret)):
+        raise ScannerError("SMTP_CONFIGURATION_MISSING")
+    failed = False
+    for item in ready:
+        message = delivery_message(item, sender, recipient)
+        # Persist this marker locally as well as the previously committed
+        # uncertain state. A failed persistence step cannot cause a resend.
+        item["smtp_stage"] = "LOCAL_SEND_STARTED"
+        save(path, state)
+        try:
+            with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20, context=ssl.create_default_context()) as smtp:
+                smtp.login(os.environ.get("EMAIL_USERNAME") or sender, secret)
+                if smtp.send_message(message):
+                    raise ScannerError("SMTP_RECIPIENT_REJECTED")
+        except (smtplib.SMTPException, OSError, ScannerError) as error:
+            item["smtp_error_type"] = type(error).__name__
+            failed = True
+        else:
+            item.update(status="SENT", smtp_stage="ACCEPTED_BY_SMTP", sent_at=datetime.now(IST).isoformat())
+        save(path, state)
+    return int(failed)
+
+
+def check_handoff(path: Path) -> None:
+    for name in ("market_state_v120_3.json", "market_state_v141_live.json", "market_state_v142_live.json",
+                 "market_state_v144_live.json"):
+        other = path.with_name(name)
+        if not other.exists():
+            continue
+        old = json.loads(other.read_text())
+        if old.get("position") or any(
+            event.get("status") in {"PENDING", "CLAIMED", "DELIVERY_UNCERTAIN"} for event in old.get("outbox", [])
+        ):
+            raise ScannerError(f"UNRESOLVED_LEGACY_STATE {name}")
+
+
+def record_audit(log: Path, record: dict) -> None:
+    log.parent.mkdir(parents=True, exist_ok=True)
+    encoded = json.dumps(record, separators=(",", ":"), allow_nan=False)
+    with log.open("a", encoding="utf-8") as stream:
+        stream.write(encoded + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def closing_review(log: Path, deadline: datetime) -> dict:
+    from collections import Counter
+
+    reasons = Counter()
+    candidates, closes = [], {}
+    invalid = 0
+    if not log.exists():
+        return {"scan_outcomes": {}, "spot_target_reviews": []}
+    with log.open(encoding="utf-8") as file:
+        for line in file:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                invalid += 1
+                continue
+            if "end_of_day" in row:
+                continue
+            outcome = row.get("next_setup_decision", row["decision"])
+            reasons[outcome] += 1
+            replay = row.get("replay", {})
+            for bar in replay.get("spot_minutes", ()):
+                at = timestamp(bar[0]) + MINUTE
+                if at <= deadline:
+                    closes.setdefault(at, float(bar[4]))
+            if row.get("targets") and row.get("invalidation") is not None and outcome != "ENTRY":
+                candidates.append((timestamp(replay.get("decision_at", row["at"])), row, outcome))
+    reviews = []
+    tape = sorted(closes.items())
+    for at, row, outcome in candidates:
+        side = row["side"]
+        for observed, spot in tape:
+            if observed <= at:
+                continue
+            if side * (spot - row["invalidation"]) <= 0:
+                break
+            if side * (spot - row["targets"][0]) >= 0:
+                reviews.append({
+                    "scan_at": at.isoformat(), "reason": outcome, "target": row["targets"][0],
+                    "target_observed_at": observed.isoformat(),
+                })
+                break
+    return {
+        "scan_outcomes": dict(reasons), "spot_target_reviews": reviews, "unreadable_lines": invalid,
+        "basis": "Recorded spot closes before cutoff, without inferred option fills or stops",
+    }
+
+
+def replay(path: Path, use_comparison: bool, cost: float) -> int:
+    """Evaluate recorded opportunities at their original decision times."""
+    history: list[Chain] = []
+    previous_spot = {}
+    with path.open(encoding="utf-8") as stream:
+        for line in stream:
+            row = json.loads(line)
+            capture = row.get("replay")
+            if not capture:
+                continue
+            decision_at = capture.get("decision_at") or row.get("entry_checked_at")
+            if not decision_at:
+                raise ScannerError("NO_CAPTURED_DECISION_TIME")
+            at, through, opens, deadline = map(
+                timestamp, (decision_at, capture["through"], capture["opens"], capture["deadline"]),
+            )
+            chain = Chain.read(capture["chain"]) if capture["chain"] else None
+            source = chain.source if chain else None
+            primary = row.get("refresh") or row.get("quote_check") or {}
+            comparison = capture.get("comparison_quotes") or {}
+            quote_basis = "MISSING_FINAL_QUOTE"
+            refresh = None
+            if primary.get("quotes"):
+                chosen = primary
+                quote_basis = "RECORDED_REFRESH"
+            elif use_comparison and comparison.get("within_slot") and comparison.get("quotes"):
+                chosen = comparison
+                quote_basis = "SAME_SCAN_COMPARISON"
+            else:
+                chosen = None
+            if chosen:
+                def refresh(keys):
+                    quotes = chosen["quotes"]
+                    if any(key not in quotes for key in keys):
+                        raise ScannerError("RECORDED_QUOTES_INCOMPLETE")
+                    return {key: quotes[key] for key in keys}, timestamp(chosen.get("at") or chosen["received_at"])
+            scan = Scan(
+                at, through, opens, deadline, parse_bars(capture["spot_minutes"], through, opens),
+                capture["opening_map"], capture.get("spot"), capture.get("india_vix"), chain, history,
+                capture.get("previous_spot", previous_spot.get(source)),
+            )
+            result = decide(scan, refresh, float(row.get("round_trip_points", cost)))
+            print(json.dumps({
+                "at": at.isoformat(), "through": through.isoformat(), "recorded": row["decision"],
+                "quote_basis": quote_basis, "position_history": "independent_opportunity", **result,
+            }, allow_nan=False))
+            if chain:
+                history.append(chain)
+                if capture.get("spot"):
+                    previous_spot[source] = capture["spot"]["last_price"]
+    return 0
+
+
+def run_cli(args) -> int:
+    mode = os.environ.get("V146_MODE", "live")
+    if mode not in ("live", "shadow"):
+        raise ScannerError("INVALID_MODE")
+    now = datetime.now(IST)
+    path = Path(os.environ.get("STATE_FILE", f"state/market_state_v145_{mode}.json"))
+    token = os.environ.get("NOTIFICATION_CLAIM_TOKEN", "")
+    cost = number(os.environ.get("ROUND_TRIP_POINTS", "0.75"), minimum=0)
+    if args.replay:
+        return replay(args.replay, args.comparison_quotes, cost)
+    if (
+        args.scan and mode == "live" and not token
+        or (args.arm_delivery or args.deliver_armed) and (mode != "live" or not token)
+    ):
+        raise ScannerError("LIVE_NOTIFICATION_TOKEN_REQUIRED")
+    log = Path(os.environ.get("AUDIT_DIR", "audit")) / f"market_scan_v148_{mode}_{now.date()}.jsonl"
+    state = load(path, now.date())
+    if args.arm_delivery:
+        count = stage_alerts(state, token, now, arm=True)
+        save(path, state)
+        print(json.dumps({"decision": "DELIVERY_ARMED", "count": count}))
+        return 0
+    if args.deliver_armed:
+        return deliver(state, path, token)
+    if args.reconcile_flat:
+        if (
+            not state["position"] or state["position"]["id"] != args.reconcile_flat
+            or os.environ.get("MANUAL_FLAT_CONFIRMED") != "1"
+        ):
+            raise ScannerError("VERIFIED_POSITION_AND_FLAT_CONFIRMATION_REQUIRED")
+        state["position"] = None
+        result = {"decision": "OPERATOR_RECONCILED_FLAT", "position_id": args.reconcile_flat}
+    elif args.requeue_alert:
+        target = next((item for item in state["outbox"] if item["id"] == args.requeue_alert), None)
+        if (
+            target is None or target["status"] != "DELIVERY_UNCERTAIN"
+            or os.environ.get("MANUAL_ALERT_UNDELIVERED_CONFIRMED") != "1"
+        ):
+            raise ScannerError("VERIFIED_ALERT_AND_MAILBOX_CONFIRMATION_REQUIRED")
+        for key in ("claim", "attempted_at", "smtp_stage", "smtp_error_type"):
+            target.pop(key, None)
+        target["status"] = "PENDING"
+        result = {"decision": "OPERATOR_REQUEUED_ALERT", "alert_id": target["id"]}
+    else:
+        if args.scan:
+            check_handoff(path)
+        result = live(state, args.preopen, lambda: datetime.now(IST), cost)
+        if mode == "live" and args.scan:
+            stage_alerts(state, token, datetime.now(IST), arm=False)
+        if mode == "shadow":
+            state["outbox"].clear()
+        if args.scan and now >= instant(now.date(), 15, 15):
+            try:
+                result["end_of_day"] = closing_review(log, instant(now.date(), 15, 15))
+            except (OSError, ValueError, KeyError, TypeError):
+                result["end_of_day"] = {"status": "REVIEW_UNAVAILABLE"}
+    record = {"version": VERSION, "mode": mode, "at": now.isoformat(), "round_trip_points": cost, **result}
+    save(path, state)
+    record_audit(log, record)
+    print(json.dumps({k: v for k, v in record.items() if k not in ("replay", "refresh", "provider_attempts")}))
+    return int(result["decision"] in {
+        "OPENING_MAP_UNAVAILABLE", "CALENDAR_UNAVAILABLE", "POSITION_EVENT_UNRESOLVED", "MARKET_DATA_UNAVAILABLE",
+    })
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    actions = parser.add_mutually_exclusive_group(required=True)
-    for name in ("version", "scan", "preopen", "arm-delivery", "deliver-armed"):
-        actions.add_argument(f"--{name}", action="store_true")
-    actions.add_argument("--reconcile-flat", metavar="POSITION_ID")
-    actions.add_argument("--requeue-alert", metavar="ALERT_ID")
+    commands = parser.add_mutually_exclusive_group(required=True)
+    for command in ("version", "preopen", "scan", "arm-delivery", "deliver-armed"):
+        commands.add_argument(f"--{command}", action="store_true")
+    commands.add_argument("--reconcile-flat", metavar="POSITION_ID")
+    commands.add_argument("--requeue-alert", metavar="ALERT_ID")
+    commands.add_argument("--replay", type=Path, metavar="AUDIT_JSONL")
+    parser.add_argument("--comparison-quotes", action="store_true", help="Permit separately recorded same-scan quotes in replay")
     args = parser.parse_args(argv)
     if args.version:
         print(VERSION)
         return 0
-    mode = os.environ.get("V146_MODE", "live")
-    if mode not in ("shadow", "live"):
-        parser.error("V146_MODE must be shadow or live")
-    path = Path(os.environ.get("STATE_FILE", f"state/market_state_v145_{mode}.json"))
-    token = os.environ.get("NOTIFICATION_CLAIM_TOKEN", "")
+    if args.comparison_quotes and not args.replay:
+        parser.error("--comparison-quotes is for replay")
     try:
-        now = datetime.now(IST)
-        log = Path(os.environ.get("AUDIT_DIR", "audit")) / f"market_scan_v147_{mode}_{now.date()}.jsonl"
-        with local_lock(path):
-            state = load(path, now.date())
-            if args.arm_delivery or args.deliver_armed:
-                if mode != "live" or not token or not path.exists():
-                    raise ScannerError("DELIVERY_REQUIRES_LIVE_STATE_AND_TOKEN")
-                if args.deliver_armed:
-                    return deliver(state, path, token)
-                count = arm_delivery(state, token, now)
-                save(path, state)
-                print(json.dumps({"decision": "DELIVERY_ARMED", "count": count}))
-                return 0
-            if args.reconcile_flat:
-                position = state["position"]
-                if (
-                    not position
-                    or position["id"] != args.reconcile_flat
-                    or os.environ.get("MANUAL_FLAT_CONFIRMED") != "1"
-                ):
-                    raise ScannerError("OPERATOR_FLAT_CONFIRMATION_AND_POSITION_ID_REQUIRED")
-                state["position"] = None
-                result = {
-                    "decision": "OPERATOR_RECONCILIATION",
-                    "position_id": position["id"],
-                }
-            elif args.requeue_alert:
-                event = next(
-                    (row for row in state["outbox"] if row["id"] == args.requeue_alert),
-                    None,
-                )
-                if (
-                    mode != "live"
-                    or not event
-                    or event["status"] != "DELIVERY_UNCERTAIN"
-                    or os.environ.get("MANUAL_ALERT_UNDELIVERED_CONFIRMED") != "1"
-                ):
-                    raise ScannerError("OPERATOR_MAILBOX_CONFIRMATION_AND_ALERT_ID_REQUIRED")
-                event.update(status="PENDING", claim=None)
-                event.pop("attempted_at", None)
-                result = {
-                    "decision": "OPERATOR_REQUEUED_ALERT",
-                    "alert_id": event["id"],
-                }
-            else:
-                if mode == "live" and args.scan and not token:
-                    raise ScannerError("NOTIFICATION_CLAIM_TOKEN_MISSING")
-                recovered = restore_runner_peak(state["position"], log, now) if args.scan else None
-                gateway = os.getenv("NSE_GATEWAY_URL")
-                backup = None
-                if gateway:
-                    try:
-                        backup = LicensedNSE(gateway, os.getenv("NSE_GATEWAY_TOKEN", ""))
-                    except FEED_ERRORS:
-                        print("Licensed backup configuration invalid", file=sys.stderr)
-                result = run_market(
-                    state,
-                    (
-                        MarketData(os.environ.get("UPSTOX_ANALYTICS_TOKEN", ""))
-                        if os.environ.get("UPSTOX_ANALYTICS_TOKEN") or not backup
-                        else backup
-                    ),
-                    args.preopen,
-                    backup=backup if os.environ.get("UPSTOX_ANALYTICS_TOKEN") else None,
-                )
-                if mode == "live" and args.scan:
-                    claim(state, token, datetime.now(IST))
-                elif mode == "shadow":
-                    state["outbox"].clear()
-                if recovered:
-                    result["runner_stop_recovery"] = recovered
-            if args.scan and now >= day_time(now, 15, 15):
-                try:
-                    result["end_of_day"] = day_review(log, state, now)
-                except FEED_ERRORS:
-                    result["end_of_day"] = {"status": "REVIEW_UNAVAILABLE"}
-            record = {"version": VERSION, "mode": mode, "at": now.isoformat(), **result}
-            save(path, state)
-            append_audit(log, record)
-            # Do not duplicate the market snapshots in the Actions console.
-            console = {
-                k: v for k, v in record.items()
-                if k not in {"replay", "primary_attempt", "standby_chain", "quote_check"}
-            }
-            print(json.dumps(console, sort_keys=True, allow_nan=False))
-            return int(
-                (
-                    args.preopen
-                    and result["decision"] in {"OPENING_MAP_UNAVAILABLE", "NO_LISTED_NIFTY_EXPIRY"}
-                )
-                or result["decision"] == "POSITION_EVENT_UNRESOLVED"
-            )
-    except FEED_ERRORS as exc:
-        print(
-            json.dumps({"version": VERSION, "decision": "ERROR", "reason": str(exc)}),
-            file=sys.stderr,
-        )
+        if args.replay:
+            return run_cli(args)
+        import fcntl
+        path = Path(os.environ.get("STATE_FILE", f"state/market_state_v145_{os.environ.get('V146_MODE', 'live')}.json"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.with_suffix(".lock").open("a") as held:
+            fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+            return run_cli(args)
+    except (ScannerError, ValueError, OSError, KeyError, TypeError, IndexError, OverflowError) as error:
+        print(json.dumps({"decision": "SCANNER_ERROR", "reason": str(error), "version": VERSION}), file=sys.stderr)
         return 1
 
 
