@@ -24,7 +24,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-VERSION = "148.0.0"
+VERSION = "148.2.0"
 STATE_SCHEMA = "145.0.0"
 IST = timezone(timedelta(hours=5, minutes=30))
 MINUTE = timedelta(minutes=1)
@@ -33,6 +33,8 @@ INDEX = "NSE_INDEX|Nifty 50"
 VIX = "NSE_INDEX|India VIX"
 LEGS = ("CE", "PE")
 MIN_RR = 1.05
+# A mapped support or resistance can turn within ten NIFTY points.
+PREOPEN_ZONE_HALF_WIDTH = 10.0
 MIN_TRAIL, MAX_TRAIL = 12.0, 15.0
 EXCHANGE_MINUTES = 375
 TRADING_DAYS = 252
@@ -293,6 +295,12 @@ class Setup:
     invalidation: float
     origin: datetime
     kind: str
+    confirmation: float | None = None
+    test_price: float | None = None
+
+    @property
+    def entry_boundary(self) -> float:
+        return self.trigger if self.confirmation is None else self.confirmation
 
 
 def overlap_range(bars: list[Bar]) -> tuple[float, float, datetime]:
@@ -381,6 +389,72 @@ def opening_context(
             "active_opening_range": opening_band(mapping), "levels": references}
 
 
+def preopen_turn(
+    side: int, last: Bar, prior: Bar, spot: float, range_edge: float,
+    balanced_history: bool, mapping: dict, grid: list[float], continuation: bool,
+) -> Setup | None:
+    """Recognize a price test followed by a confirmed move away from its zone."""
+    latest_test = last.low if side == 1 else last.high
+    prior_test = prior.low if side == 1 else prior.high
+    prior_extreme = prior.high if side == 1 else prior.low
+    observed_turns: list[Setup] = []
+    mapped = opening_references(mapping)
+    for level, references in mapped.items():
+        # Once price has passed the next mapped level, the older test
+        # cannot launch an entry. The new level needs its own confirmation.
+        if any(side * (other - level) > 0 and side * (spot - other) > 0 for other in mapped):
+            continue
+        # A level can be tested from either side, including a lost floor
+        # acting as resistance. Live chain confirmation comes before this.
+        exit_edge = level + side * PREOPEN_ZONE_HALF_WIDTH
+        approach_edge = level - side * PREOPEN_ZONE_HALF_WIDTH
+        confirmation = (
+            max((exit_edge, range_edge), key=lambda price: side * price)
+            if balanced_history else exit_edge
+        )
+        if (
+            directional_prices(side, last.close, exit_edge)
+            and directional_prices(side, spot, confirmation)
+        ):
+            if (
+                abs(latest_test - level) <= PREOPEN_ZONE_HALF_WIDTH
+                and side * (prior.close - approach_edge) >= 0
+            ):
+                test_price, test_at = latest_test, last.start
+            elif (
+                abs(prior_test - level) <= PREOPEN_ZONE_HALF_WIDTH
+                and side * (prior.close - approach_edge) >= 0
+                and not directional_prices(side, prior.close, confirmation)
+            ):
+                test_price, test_at = prior_test, prior.start
+            else:
+                test_price = None
+            if test_price is not None:
+                role = "SUPPORT" if side == 1 else "RESISTANCE"
+                kind = (
+                    "PREOPEN_ZONE_TURN" if any(item["role"] == role for item in references)
+                    else "PREOPEN_ZONE_ROLE_FLIP"
+                )
+                observed_turns.append(Setup(
+                    side, level, test_price, test_at, kind, confirmation, test_price,
+                ))
+                continue
+
+        # Preserve the established two-candle retest for wicks through the
+        # level. A confirmed deep test can return through the centre.
+        defended = min(latest_test, prior_test) if side == 1 else max(latest_test, prior_test)
+        if (
+            continuation
+            and nearest(grid, level) == nearest(grid, latest_test) == nearest(grid, prior_test)
+            and side * (defended - level) <= 0
+            and all(directional_prices(side, price, level) for price in (prior.close, last.close, spot))
+            and directional_prices(side, last.close, prior_extreme)
+            and directional_prices(side, spot, range_edge)
+        ):
+            observed_turns.append(Setup(side, level, defended, prior.start, "PREOPEN_LEVEL_RETEST"))
+    return max(observed_turns, key=lambda setup: side * setup.trigger, default=None)
+
+
 def structure(
     side: int, bars: list[Bar], last_minute: Bar, spot: float,
     previous_spot: float | None, mapping: dict, grid: list[float], rows: list[Strike],
@@ -391,12 +465,11 @@ def structure(
     if prior.start + INTERVAL != last.start:
         return None
     baseline = prior.close if previous_spot is None else previous_spot
-    if not all(
+    continuation = all(
         directional_prices(side, newer, older)
         for newer, older in ((spot, baseline), (spot, last_minute.open),
                              (last.close, last.open), (last.close, prior.close))
-    ):
-        return None
+    )
     low, high, origin = overlap_range(bars[:-1])
     edge = high if side == 1 else low
     start = min(baseline, prior.close) if side == 1 else max(baseline, prior.close)
@@ -406,58 +479,49 @@ def structure(
             pivot_highs.append(center.high)
         if center.low < min(left.low, right.low):
             pivot_lows.append(center.low)
-    # In a range with established swing boundaries, crossing a mapped level
-    # inside the range is still an internal move. An opening transition can
-    # act on a mapped level before both swing boundaries are established.
-    known = {float(item["price"]) for item in mapping["levels"]}
     balanced_history = bool(pivot_highs and pivot_lows)
-    prior_touch = prior.high if side == 1 else prior.low
-    crossed = [
-        k for k in known
-        if side * (start - k) <= 0 < side * (spot - k)
-        and (
-            not balanced_history
-            or directional_prices(side, spot, edge) and side * (prior_touch - k) < 0
-        )
-    ]
-    # Nearby closing-OI levels remain usable after the open. Their crossing
-    # requires a completed close and fresh spot on the new side of the level.
-    for nearby in mapping.get("nearby_levels", ()):
-        price = float(nearby["price"])
-        if price not in known and side * (start - price) <= 0 and all(
-            directional_prices(side, observed, price) for observed in (last.close, spot)
-        ):
-            crossed.append(price)
     stop = last.low if side == 1 else last.high
-    if crossed:
-        trigger = max(crossed, key=lambda level: side * level)
-        return Setup(side, trigger, stop, origin, "PREOPEN_LEVEL_BREAK") if directional_prices(side, spot, stop) else None
+    if continuation and directional_prices(side, spot, stop):
+        # In a range with established swing boundaries, crossing a mapped level
+        # inside the range is still an internal move. An opening transition can
+        # act on a mapped level before both swing boundaries are established.
+        known = {float(item["price"]) for item in mapping["levels"]}
+        prior_touch = prior.high if side == 1 else prior.low
+        crossed = [
+            k for k in known
+            if side * (start - k) <= 0 < side * (spot - k)
+            and (
+                not balanced_history
+                or directional_prices(side, spot, edge) and side * (prior_touch - k) < 0
+            )
+        ]
+        # Nearby closing-OI levels remain usable after the open. Their crossing
+        # requires a completed close and fresh spot on the new side of the level.
+        for nearby in mapping.get("nearby_levels", ()):
+            price = float(nearby["price"])
+            if price not in known and side * (start - price) <= 0 and all(
+                directional_prices(side, observed, price) for observed in (last.close, spot)
+            ):
+                crossed.append(price)
+        if crossed:
+            trigger = max(crossed, key=lambda level: side * level)
+            return Setup(side, trigger, stop, origin, "PREOPEN_LEVEL_BREAK")
 
-    prior_extreme = float(mapping["prior"][2 if side == 1 else 3])
-    if (
-        side * (start - prior_extreme) <= 0
-        and all(directional_prices(side, price, prior_extreme) for price in (last.close, spot))
-        and directional_prices(side, spot, stop)
-    ):
-        return Setup(side, prior_extreme, stop, origin, "PREOPEN_PRIOR_EXTREME_BREAK")
+        prior_extreme = float(mapping["prior"][2 if side == 1 else 3])
+        if (
+            side * (start - prior_extreme) <= 0
+            and all(directional_prices(side, price, prior_extreme) for price in (last.close, spot))
+            and directional_prices(side, spot, stop)
+        ):
+            return Setup(side, prior_extreme, stop, origin, "PREOPEN_PRIOR_EXTREME_BREAK")
 
-    # A mapped floor/ceiling can hold without a crossing between two scans.
-    prior_test = prior.low if side == 1 else prior.high
-    rejection_edge = prior.high if side == 1 else prior.low
-    defended = min(stop, prior_test) if side == 1 else max(stop, prior_test)
-    touched = [
-        k for k in opening_references(mapping)
-        if nearest(grid, k) == nearest(grid, stop) == nearest(grid, prior_test)
-        and side * (defended - k) <= 0
-        and all(directional_prices(side, price, k) for price in (prior.close, last.close, spot))
-    ]
-    if (
-        touched and directional_prices(side, last.close, rejection_edge)
-        and directional_prices(side, spot, edge)
-        and directional_prices(side, spot, defended)
-    ):
-        return Setup(side, max(touched, key=lambda k: side * k), defended, prior.start, "PREOPEN_LEVEL_RETEST")
+    tested = preopen_turn(side, last, prior, spot, edge, balanced_history, mapping, grid, continuation)
+    if tested:
+        return tested
+    if not continuation:
+        return None
 
+    crossed = []
     band_low, band_high = opening_band(mapping)
     # Keep mapped levels authoritative while spot is still trading inside
     # the opening band. Confirm a move outside on both close and fresh spot
@@ -528,6 +592,24 @@ def live_oi_exits(side: int, spot: float, rows: list[Strike]) -> tuple[list[floa
     return targets[:2], max(stops, key=lambda level: side * level) if stops else None
 
 
+def defended_preopen_levels(side: int, target: float, rows: list[Strike], mapping: dict) -> list[float]:
+    """Mapped barriers on the way to T1 whose defending OI lead is growing."""
+    mapped = opening_references(mapping)
+    role = "RESISTANCE" if side == 1 else "SUPPORT"
+    defended = []
+    for row in rows:
+        if side * (row.price - target) > PREOPEN_ZONE_HALF_WIDTH or not any(
+            level["role"] == role for level in mapped.get(row.price, ())
+        ):
+            continue
+        defense, opposite = row.legs(side)
+        added_defense = defense.now.oi - defense.before.oi
+        added_opposite = opposite.now.oi - opposite.before.oi
+        if defense.now.oi > opposite.now.oi and added_defense > max(0, added_opposite):
+            defended.append(row.price)
+    return defended
+
+
 @dataclass(frozen=True)
 class Scan:
     at: datetime
@@ -551,6 +633,7 @@ class Idea:
     stop: float
     window: list[float]
     diagnostics: list[dict]
+    quote_boundary: float
 
 
 def screen(scan: Scan) -> tuple[Idea | None, dict]:
@@ -673,13 +756,34 @@ def screen(scan: Scan) -> tuple[Idea | None, dict]:
         setup_invalidation=setup.invalidation, invalidation=stop, structure_source=setup.kind,
         target_sources=["LIVE_OI"] * len(targets), stop_source="LIVE_OI" if stop is not None else None,
     )
+    if setup.test_price is not None:
+        audit["preopen_zone_test"] = {
+            "level": setup.trigger, "observed_extreme": setup.test_price,
+            "width": PREOPEN_ZONE_HALF_WIDTH, "confirmation_price": setup.entry_boundary,
+        }
     if not eligible:
         return None, dict(audit, decision="NO_ELIGIBLE_STRIKE")
     if len(targets) != 2:
         return None, dict(audit, decision="TWO_LIVE_OI_TARGETS_UNAVAILABLE")
     if stop is None:
         return None, dict(audit, decision="NO_DEFENDED_LIVE_OI_STOP")
-    return Idea(setup, eligible, targets, stop, window, checks), dict(audit, decision="WAITING_FOR_REFRESH")
+    levels = defended_preopen_levels(side, targets[0], rows, scan.mapping)
+    if levels:
+        uncleared = [level for level in levels if not all(
+            directional_prices(side, price, level + side * PREOPEN_ZONE_HALF_WIDTH)
+            for price in (bars[-1].close, spot.price)
+        )]
+        if uncleared:
+            return None, dict(audit, decision="DEFENDED_PREOPEN_LEVEL_BEFORE_TARGET",
+                              blocking_preopen_levels=uncleared)
+        audit["cleared_preopen_levels"] = levels
+    quote_boundary = max(
+        [setup.entry_boundary, *(level + side * PREOPEN_ZONE_HALF_WIDTH for level in levels)],
+        key=lambda price: side * price,
+    )
+    return Idea(setup, eligible, targets, stop, window, checks, quote_boundary), dict(
+        audit, decision="WAITING_FOR_REFRESH",
+    )
 
 
 def implied_move(spot: float, volatility: float, minutes: float) -> float:
@@ -750,7 +854,7 @@ def decide(scan: Scan, refresh: Refresh | None, cost: float) -> dict:
     side = idea.setup.side
     if (
         not compare(fresh, initial) or not vix or now - scan.chain.at > MINUTE
-        or not directional_prices(side, fresh.price, idea.setup.trigger)
+        or not directional_prices(side, fresh.price, idea.quote_boundary)
         or not directional_prices(side, fresh.price, idea.setup.invalidation)
         or not directional_prices(side, fresh.price, idea.stop)
         or option_window(scan.chain.grid, fresh.price, scan.mapping["strike_step"]) != idea.window
@@ -1276,6 +1380,8 @@ def live(state: dict, preopen: bool, clock: Callable[[], datetime], cost: float)
         return {"decision": "POSITION_CLOSED", "position_action": close_position(state, start, "SESSION_EXIT")}
     if not preopen and start >= instant(day, 15, 15):
         return {"decision": "SESSION_ENDED"}
+    if not preopen and start >= instant(day, 15, 0) and not state["position"]:
+        return {"decision": "ENTRY_CUTOFF"}
     feeds = get_feeds()
     errors = {}
     session = None
