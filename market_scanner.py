@@ -20,11 +20,12 @@ from hashlib import sha256
 from itertools import pairwise
 from pathlib import Path
 from statistics import median
+from time import perf_counter
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-VERSION = "2.0.2"
+VERSION = "2.1.0"
 STATE_SCHEMA = "145.0.0"
 IST = timezone(timedelta(hours=5, minutes=30))
 MINUTE = timedelta(minutes=1)
@@ -45,6 +46,8 @@ def timestamp(value: str | float) -> datetime:
         raise TypeError("Invalid timestamp")
     if isinstance(value, (int, float)):
         return datetime.fromtimestamp(value / 1000, IST)
+    if isinstance(value, str) and value.isascii() and value.isdigit():
+        return datetime.fromtimestamp(int(value) / 1000, IST)
     value = datetime.fromisoformat(value)
     if value.tzinfo is None:
         raise ValueError("Timestamp requires a time zone")
@@ -69,6 +72,22 @@ def optional(value, *, minimum=None) -> float | None:
         return number(value, minimum=minimum)
     except (TypeError, ValueError, OverflowError):
         return None
+
+
+def open_interest_units(value, lot):
+    units = optional(value, minimum=0)
+    return int(units) if units is not None and units % lot == 0 else None
+
+
+def fresh_greeks(row, slot, at):
+    if not row.get("iv") or row.get("delta") is None or row.get("gamma") is None:
+        return False
+    if not (observed := row.get("greeks_at")):
+        return True
+    try:
+        return max(slot, at - timedelta(seconds=Rules().fresh)) <= timestamp(observed) <= at
+    except INPUT_ERRORS:
+        return False
 
 
 @dataclass(frozen=True)
@@ -243,6 +262,9 @@ class Feed:
         self.source = source
 
     def get(self, path: str, params: dict | None = None):
+        return self.response(path, params)[0]
+
+    def response(self, path: str, params: dict | None = None):
         address = self.endpoint + path + (f"?{urlencode(params)}" if params else "")
         request = Request(
             address,
@@ -260,8 +282,7 @@ class Feed:
 
         try:
             with build_opener(NoRedirect()).open(request, timeout=7) as response:
-                if path == "/v2/option/chain" and optional(response.headers.get("Age"), minimum=0):
-                    raise ScannerError("CACHED_CHAIN_RESPONSE")
+                age = response.headers.get("Age")
                 data = json.load(response)
         except HTTPError as error:
             raise ScannerError(f"{self.source}_HTTP_{error.code}") from None
@@ -269,7 +290,7 @@ class Feed:
             raise ScannerError(f"{self.source}_RESPONSE_UNAVAILABLE") from None
         if not isinstance(data, dict) or data.get("status") != "success" or "data" not in data:
             raise ScannerError(f"{self.source}_INVALID_RESPONSE")
-        return data["data"]
+        return data["data"], age
 
     def session(self, day: date) -> tuple[datetime, datetime] | None:
         sessions = self.get(f"/v2/market/timings/{day}")
@@ -314,7 +335,11 @@ class Feed:
 
     def chain(self, expiry: str, contracts: list[dict], clock: Callable[[], datetime]) -> dict:
         listed = {r["instrument_key"]: r for r in contracts}
-        payload = self.get("/v2/option/chain", {"instrument_key": INDEX, "expiry_date": expiry})
+        payload, cache_age = self.response("/v2/option/chain", {"instrument_key": INDEX, "expiry_date": expiry})
+        received = clock()
+        age = 0 if cache_age is None else optional(cache_age, minimum=0)
+        if age is None or age > Rules().fresh:
+            raise ScannerError("CHAIN_HTTP_AGE_EXCEEDS_FRESHNESS_OR_INVALID")
         rows, duplicates = {}, set()
         for strike in payload:
             if strike.get("underlying_key") != INDEX or strike.get("expiry") != expiry:
@@ -330,7 +355,7 @@ class Feed:
                 market, greeks = item.get("market_data") or {}, item.get("option_greeks") or {}
                 rows[key] = {
                     **contract,
-                    "oi": optional(market.get("oi"), minimum=0),
+                    "oi": open_interest_units(market.get("oi"), contract["lot_size"]),
                     "ltp": optional(market.get("ltp"), minimum=0.01),
                     "bid": optional(market.get("bid_price"), minimum=0.01),
                     "ask": optional(market.get("ask_price"), minimum=0.01),
@@ -341,25 +366,79 @@ class Feed:
                     "vega_per_pp": normalize_vega(greeks),
                     **{k: optional(greeks.get(k)) for k in ("iv", "delta", "theta", "gamma", "vega")},
                 }
+        rows = [row for key, row in rows.items() if key not in duplicates]
         if not rows:
             raise ScannerError("EMPTY_CHAIN")
+        dated = [timestamp(row["market_at"]) for row in rows if row["market_at"] is not None]
+        window_start = received - timedelta(seconds=Rules().fresh)
+        if any(not window_start <= at <= received for at in dated):
+            raise ScannerError("STALE_OR_FUTURE_CHAIN_FIELDS")
+        if age and len(dated) != len(rows):
+            raise ScannerError("CACHED_CHAIN_MARKET_TIME_UNVERIFIED")
         return {
             "source": self.source,
             "expiry": expiry,
-            "received_at": clock().isoformat(),
-            "time_basis": "receipt",
+            "received_at": iso(received),
+            **({"event_at": iso(min(dated))} if len(dated) == len(rows) else {}),
+            "time_basis": "market_timestamp" if len(dated) == len(rows) else "receipt",
+            "oi_basis": "OPTION_CHAIN",
+            "http_age_seconds": age,
             "request_ok": True,
             "columns": list(CHAIN_COLUMNS),
-            "rows": [[row[k] for k in CHAIN_COLUMNS] for key, row in rows.items() if key not in duplicates],
+            "rows": [[row[k] for k in CHAIN_COLUMNS] for row in rows],
         }
+
+    def chain_from_quotes(self, expiry, contracts, clock, slot):
+        quotes = self.quotes([row["instrument_key"] for row in contracts])
+        at = clock()
+        rows = []
+        for contract in contracts:
+            q = quotes.get(contract["instrument_key"])
+            bid, ask = (fresh_read(q, key, slot, at, Rules()) for key in ("bid", "ask"))
+            if not bid or not ask or ask.price < bid.price:
+                continue
+            oi = open_interest_units(q.get("oi"), contract["lot_size"])
+            if oi is None:
+                continue
+            rows.append({
+                **contract, "oi": oi, "volume": q.get("volume"), "ltp": q.get("last_price"),
+                "bid": bid.price, "ask": ask.price, "market_at": iso(bid.at),
+            })
+        if not rows:
+            raise ScannerError("NO_FRESH_FULL_QUOTE_OI")
+        return {"source": self.source, "expiry": expiry, "received_at": iso(at),
+                "event_at": min(row["market_at"] for row in rows), "time_basis": "market_timestamp",
+                "oi_basis": "FULL_MARKET_QUOTES", "request_ok": True, "rows": rows}
+
+    def option_greeks(self, keys, clock):
+        data, header = self.response("/v3/market-quote/option-greek", {"instrument_key": ",".join(keys)})
+        if header is not None and optional(header, minimum=0) != 0:
+            raise ScannerError("GREEKS_CACHE_FRESHNESS_UNVERIFIED")
+        received = clock()
+        selected = {}
+        for row in data.values():
+            key = row.get("instrument_token")
+            if key not in keys:
+                continue
+            if key in selected:
+                raise ScannerError("DUPLICATE_GREEKS_INSTRUMENT")
+            selected[key] = {
+                **{field: optional(row.get(field)) for field in ("iv", "delta", "theta", "gamma", "vega")},
+                "greeks_at": row.get("timestamp"),
+                "greeks_received_at": iso(received),
+                "theta_per_minute": normalize_theta(row), "vega_per_pp": normalize_vega(row),
+            }
+        return selected
 
     def quotes(self, keys: list[str]) -> dict:
         data = self.get("/v2/market-quote/quotes", {"instrument_key": ",".join(dict.fromkeys(keys))})
-        result = {}
+        result, duplicates = {}, set()
         for row in data.values():
             key = row.get("instrument_token")
             if key not in keys or row.get("timestamp") is None:
                 continue
+            if key in result:
+                duplicates.add(key)
             if key in {INDEX, VIX}:
                 price = optional(row.get("last_price"), minimum=0.01)
                 quote_data = {"last_price": price}
@@ -375,12 +454,14 @@ class Feed:
                         for label, entries in (("bid_size", depth.get("buy")), ("ask_size", depth.get("sell")))
                     }
                 )
+                quote_data.update(last_price=optional(row.get("last_price"), minimum=0.01),
+                                  oi=optional(row.get("oi"), minimum=0), volume=optional(row.get("volume"), minimum=0))
             result[key] = {
                 name: value
                 for name, value in {"timestamp": row["timestamp"], **quote_data}.items()
                 if value is not None
             }
-        return result
+        return {key: item for key, item in result.items() if key not in duplicates}
 
     def candles(self, key: str = INDEX) -> list:
         data = self.get(f"/v3/historical-candle/intraday/{quote(key, safe='')}/minutes/1")
@@ -500,13 +581,14 @@ class Feed:
 
 def save(path: Path, state: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    encoded = json.dumps(state, separators=(",", ":"), allow_nan=False)
     path_temp = None
     try:
         with tempfile.NamedTemporaryFile(
             mode="w", dir=path.parent, prefix=f".{path.name}.", delete=False
         ) as file:
             path_temp = Path(file.name)
-            json.dump(state, file, separators=(",", ":"), allow_nan=False)
+            file.write(encoded)
             file.flush()
             os.fsync(file.fileno())
         path_temp.replace(path)
@@ -543,16 +625,10 @@ def select_provider_map(state, feed, day, expiry, listed):
 
 
 def get_feeds() -> list[Feed]:
-    feeds = []
     token = os.environ.get("UPSTOX_ANALYTICS_TOKEN")
-    if token:
-        feeds.append(Feed("https://api.upstox.com", token, "UPSTOX"))
-    endpoint, token = os.environ.get("NSE_GATEWAY_URL"), os.environ.get("NSE_GATEWAY_TOKEN")
-    if endpoint and token:
-        feeds.append(Feed(endpoint, token, "NSE_LICENSED"))
-    if not feeds:
+    if not token:
         raise ScannerError("MARKET_DATA_PROVIDER_NOT_CONFIGURED")
-    return feeds
+    return [Feed("https://api.upstox.com", token, "UPSTOX")]
 
 
 def stage_alerts(state: dict, token: str, now: datetime, arm: bool) -> int:
@@ -731,9 +807,92 @@ def check_handoff(path: Path) -> None:
             raise ScannerError(f"UNRESOLVED_LEGACY_STATE {name}")
 
 
+AUDIT_PREFIXES = ("spot_minutes", "option_minutes")
+AUDIT_SHARED = ("opening_map", "prior_session")
+
+
+def audit_tail(path):
+    if not path.exists():
+        return {}
+    with path.open("rb") as stream:
+        end = stream.seek(0, os.SEEK_END)
+        start = end
+        parts = []
+        while start:
+            count = min(start, 8192)
+            start -= count
+            stream.seek(start)
+            part = stream.read(count)
+            # Ignore the final newline while finding the previous record.
+            scan = part[:-1] if start + count == end and part.endswith(b"\n") else part
+            if b"\n" in scan:
+                parts.append(part[scan.rfind(b"\n") + 1 :])
+                break
+            parts.append(part)
+    return json.loads(b"".join(reversed(parts))) if parts else {}
+
+
+def pack_audit_record(record, previous):
+    frame = record.get("replay")
+    if not frame or "through" not in frame:
+        return record
+    prior = previous.get("replay") or {}
+    slot = timestamp(frame["through"])
+    checkpoint = (
+        (prior.get("through") is None or timestamp(prior["through"]).date() != slot.date())
+        or prior.get("source") != frame.get("source")
+        or slot.minute % 15 == 0
+    )
+    stored = dict(frame)
+    hashes, references = {}, {}
+    for field in (*AUDIT_PREFIXES, *AUDIT_SHARED):
+        if field not in frame:
+            continue
+        value = frame[field]
+        prior_hash, same_value = (previous.get("replay_hashes") or {}).get(field), False
+        if field in AUDIT_PREFIXES and isinstance(value, list):
+            count = (previous.get("replay_counts") or {}).get(field, 0)
+            prefix = value[:count]
+            if not checkpoint and prior_hash and count <= len(value) and fingerprint(prefix) == prior_hash:
+                stored[field] = value[count:]
+                same_value = True
+        elif not checkpoint and prior_hash == fingerprint(value):
+            stored.pop(field)
+            same_value = True
+        hashes[field] = fingerprint(value)
+        if same_value:
+            references[field] = prior_hash
+    return {
+        **record, "replay": stored, "replay_hashes": hashes, "replay_references": references,
+        "replay_counts": {field: len(frame[field]) for field in AUDIT_PREFIXES if isinstance(frame.get(field), list)},
+    }
+
+
+def iter_audit_rows(lines):
+    previous = {}
+    for line in lines:
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        if "replay_hashes" not in row:
+            previous = {}
+            yield row
+            continue
+        frame = row["replay"]
+        for field, reference in row["replay_references"].items():
+            if field not in previous or fingerprint(previous[field]) != reference:
+                raise ScannerError("AUDIT_BASE_SNAPSHOT_MISSING_OR_CHANGED")
+            frame[field] = previous[field] + frame[field] if field in AUDIT_PREFIXES else previous[field]
+        for field, expected in row["replay_hashes"].items():
+            if fingerprint(frame[field]) != expected:
+                raise ScannerError("AUDIT_SNAPSHOT_HASH_MISMATCH")
+        previous = frame
+        yield row
+
+
 def record_audit(log: Path, record: dict) -> None:
     log.parent.mkdir(parents=True, exist_ok=True)
-    encoded = json.dumps(record, separators=(",", ":"), allow_nan=False)
+    encoded = json.dumps(pack_audit_record(record, audit_tail(log)), separators=(",", ":"), allow_nan=False)
     with log.open("a", encoding="utf-8") as stream:
         stream.write(encoded + "\n")
         stream.flush()
@@ -899,8 +1058,11 @@ def normalize_snapshot(raw):
         a, b = timestamp(prior["opens"]), timestamp(prior["closes"])
         if not a < b <= opens or a.date() == opens.date():
             raise ScannerError("INVALID_PRIOR_SESSION")
-        past = clip_bars(prior.get("bars", []), a, b)
-        warmup = {w: aggregate(past, a, w) for w in (3, 10)}
+        if "bars_by_width" in prior:
+            warmup = {w: clip_bars(prior["bars_by_width"][str(w)], a, b, w) for w in (3, 10)}
+        else:
+            past = clip_bars(prior.get("bars", []), a, b)
+            warmup = {w: aggregate(past, a, w) for w in (3, 10)}
     return {
         **raw,
         "open": opens,
@@ -1992,7 +2154,7 @@ def pair_changes(new, old, wing, rows, previous_rows, r):
 
 
 def directional_oi(pairs, wing, spot, side, threshold):
-    scores, relevant = {}, 0
+    scores, relevant, new_participation = {}, 0, 0
     relevant_keys = set(sorted(wing, key=lambda k: (abs(k - spot), k))[:5])
     for strike, changes in pairs.items():
         contributions = [
@@ -2009,6 +2171,10 @@ def directional_oi(pairs, wing, spot, side, threshold):
             "contributions": contributions,
         }
         relevant += int(qualified and strike in relevant_keys)
+        new_participation += int(strike in relevant_keys and any(
+            contribution > 0 and leg["g"] >= threshold.oi_change
+            for contribution, leg in zip(contributions, changes)
+        ))
     values = [row["f"] for row in scores.values()]
     breadth = sum(v > 0 for v in values) / len(values) if values else 0
     center = median(values) if values else 0
@@ -2016,6 +2182,7 @@ def directional_oi(pairs, wing, spot, side, threshold):
         "f": center,
         "breadth": breadth,
         "relevant": relevant,
+        "new_participation": new_participation,
         "scores": scores,
         "passes": center > 0 and breadth >= threshold.breadth and relevant >= 2,
     }
@@ -2078,12 +2245,19 @@ def calculate_oi_evidence(snapshot, captures, spot, rules):
         return empty, "STALE_CURRENT_CHAIN"
     current = Chain(observed, new.source, new.expiry, new.legs)
     past = []
+    route = raw.get("oi_basis", "OPTION_CHAIN")
+    incompatible = False
     for rec in captures:
         old = Chain.read(rec)
         prior = Chain(capture_time(rec), old.source, old.expiry, old.legs)
         if adjacent(current, prior, opens, rules) and not rec.get("cached") and rec.get("request_ok", True):
-            past.append((rec, prior))
+            if rec.get("oi_basis", "OPTION_CHAIN") == route:
+                past.append((rec, prior))
+            else:
+                incompatible = True
     if len(past) != 1:
+        if not past and incompatible:
+            return empty, "MISSING_PREVIOUS_COMPARABLE_CHAIN"
         return empty, "MISSING_PREVIOUS_CHAIN" if not past else "AMBIGUOUS_PREVIOUS_CHAIN"
     old_raw, old = past[0]
     grid = sorted(set(snapshot.get("listed_grid") or new.grid))
@@ -2124,6 +2298,7 @@ def calculate_oi_evidence(snapshot, captures, spot, rules):
             for chain in [Chain.read(rec)]
             if not rec.get("cached")
             and rec.get("request_ok", True)
+            and rec.get("oi_basis", "OPTION_CHAIN") == route
             and adjacent(old, Chain(capture_time(rec), chain.source, chain.expiry, chain.legs), opens, rules)
         ),
         None,
@@ -2244,9 +2419,11 @@ def qualify_contract(oi, strike, side, spot, quotes, at, slot, risk, r):
     except INPUT_ERRORS:
         if not manual or oi["new"].source != "UPSTOX" or metadata.get("greeks_at") is not None:
             return None, "GREEK_TIMESTAMP_UNVERIFIED"
-        # Upstox's documented chain schema supplies Greeks on the same
-        # response without a field timestamp. Use receipt time in this trial.
-        greek_time, greek_time_basis = observed, "UPSTOX_CHAIN_RECEIPT"
+        if metadata.get("greeks_received_at"):
+            greek_time = timestamp(metadata["greeks_received_at"])
+            greek_time_basis = "UPSTOX_GREEKS_RECEIPT"
+        else:
+            greek_time, greek_time_basis = observed, "UPSTOX_CHAIN_RECEIPT"
     if (
         not max(slot, at - timedelta(seconds=r.fresh)) <= greek_time <= at
         or (max(bid.at, observed, greek_time) - min(bid.at, observed, greek_time)).total_seconds() > r.fresh
@@ -2273,6 +2450,7 @@ def qualify_contract(oi, strike, side, spot, quotes, at, slot, risk, r):
         "f": pair["f"],
         "prior_mid": own["previous"] if own["basis"] == "MID" else None,
         "mid_change": (bid.price + ask.price) / 2 - own["previous"] if own["basis"] == "MID" else None,
+        "premium_response": bid.price - own["previous"],
         "oi": pair["legs"],
         "expiry": oi["new"].expiry,
         "source": oi["new"].source,
@@ -3236,6 +3414,11 @@ def manage_position(snapshot, state, price, r, events):
         observations.sort(key=lambda row: row[0])
     gap = None
     health = {}
+    invalidations = {
+        row["at"]: row
+        for row in price.get("protection_events", [])
+        if row["kind"] == "INVALIDATED" and row["side"] == side
+    }
     for t, bar, option_bar, spot_value, bid, modern in observations:
         deadline = t >= snapshot["exit"] or opened.date() != at.date()
         if bid is not None:
@@ -3309,7 +3492,10 @@ def manage_position(snapshot, state, price, r, events):
             details["execution"] = "POSSIBLE_LTP_TOUCH"
         if reason:
             return terminate_position(snapshot, state, p, events, t, reason, details, replay)
+        invalidation = invalidations.get(iso(t))
         if gap and not (trial and bid is not None and spot_value is not None):
+            if trial and invalidation:
+                return terminate_position(snapshot, state, p, events, t, "PROTECTED_TREND_INVALIDATED", details, replay)
             continue
         if spot_value is None:
             if not trial and (
@@ -3410,20 +3596,12 @@ def manage_position(snapshot, state, price, r, events):
                     premium_target_reached=reached,
                 )
                 return finish_position(snapshot, state, p, t, "T2", details, replay)
-        if trial:
-            continue
-        invalidation = next(
-            (
-                row
-                for row in price.get("protection_events", [])
-                if row["at"] == iso(t) and row["kind"] == "INVALIDATED" and row["side"] == side
-            ),
-            None,
-        )
         if invalidation:
             return terminate_position(
                 snapshot, state, p, events, t, "PROTECTED_TREND_INVALIDATED", details, replay
             )
+        if trial:
+            continue
         if bar is not None and option_bar is not None:
             favorable = extreme(bar, side)
             if (
@@ -3592,7 +3770,18 @@ def arm_forming_setups(snapshot, price, rules):
 
 
 def trial_entry_block(snapshot, price, setup, spot, rules):
-    """Require completed price confirmation when the current structure is choppy."""
+    """Keep protected trend causal, while admitting a defended local reversal."""
+    side = setup["side"]
+    pending = price.get("pending")
+    neckline = setup.get("neckline")
+    local_reversal = (
+        setup["pattern"] in ("S4", "S5")
+        and setup.get("zone") is not None
+        and neckline is not None
+        and side * (spot - neckline) > 0
+        and accepted(snapshot["bars"], aggregate(snapshot["bars"], snapshot["open"], 3),
+                     neckline, side, setup["a"], setup["b"], rules)
+    )
     box = price.get("box")
     if box and box["qualified"]:
         inside = box["low"] - box["b"] <= spot <= box["high"] + box["b"]
@@ -3605,17 +3794,25 @@ def trial_entry_block(snapshot, price, setup, spot, rules):
     ):
         return "CHOPPY_RANGE"
     recent = price.get("broken_box")
-    if recent and snapshot["scan"] - timestamp(recent["broken"]) <= 5 * INTERVAL:
-        side = recent["break_side"]
-        edge = recent["high"] if side == 1 else recent["low"]
-        if setup["side"] != side or side * (spot - edge) <= recent["b"]:
+    if recent and snapshot["scan"] - timestamp(recent["broken"]) <= rules.trigger_minutes * MINUTE:
+        break_side = recent["break_side"]
+        edge = recent["high"] if break_side == 1 else recent["low"]
+        if (side != break_side or break_side * (spot - edge) <= recent["b"]) and not local_reversal:
             return "RECENT_RANGE_BREAK_UNCONFIRMED_AT_QUOTE"
-    pending = price.get("pending")
-    if price["p"] == -setup["side"] or (
-        pending and pending["side"] == setup["side"] and not pending.get("confirmed")
+    if (price["p"] == -side or (pending and pending["side"] == side and not pending.get("confirmed"))) and (
+        not local_reversal
     ):
         return "COUNTERTREND_REVERSAL_UNCONFIRMED"
     return None
+
+
+def select_trial_candidate(rows, rules):
+    def rank(row):
+        c, plan = row["contract"], row["plan"]
+        reward_margin = min(plan["rr"][0] / rules.rr1, plan["rr"][1] / rules.rr2)
+        return reward_margin, -max(plan["times"]), c["premium_response"] / c["ask"], -c["spread"], c["f"]
+
+    return sorted(rows, key=rank, reverse=True)
 
 
 def review_strikes(snapshot, captures, rules):
@@ -3829,7 +4026,17 @@ def evaluate_entries(snapshot, state, config, model):
         if not scores["passes"]:
             base["candidates"].append({**common, "reason": "NO_DIRECTIONAL_CHAIN_OI"})
             continue
+        pending = price.get("pending")
+        reversal_unconfirmed = price["p"] == -side or (
+            pending and pending["side"] == side and not pending.get("confirmed")
+        )
+        if trial and reversal_unconfirmed and not scores["new_participation"]:
+            base["candidates"].append({**common, "reason": "COUNTERTREND_OI_ONLY_UNWINDING"})
+            continue
         barriers = [z for z in oi["levels"] if z["role"] == -side]
+        if trial and price["p"] == -side and price["protection"] is not None:
+            barriers.append({"low": price["protection"], "high": price["protection"],
+                             "id": price["trend_id"], "basis": "OPPOSING_PROTECTION"})
         targets, reason = advance_opportunity(
             setup, snapshot, price, scores, barriers, spot.price, r, config.pathway
         )
@@ -3932,7 +4139,7 @@ def evaluate_entries(snapshot, state, config, model):
         return {**base, "decision": "NO_QUALIFIED_ENTRY"}
     if len({row["side"] for row in ranked}) > 1:
         return {**base, "decision": "COMPETING_DIRECTIONS"}
-    ordered = select_candidate(ranked, "confirmed" if trial else config.pathway)
+    ordered = select_trial_candidate(ranked, r) if trial else select_candidate(ranked, config.pathway)
     for order, row in enumerate(ordered, 1):
         row["rank"] = order
     return {**base, "decision": "QUALIFIED", "selected": ordered[0]}
@@ -4051,6 +4258,8 @@ def process_scan(raw_snapshot, prior_state, config=ScanConfig(), model=None):
     managed = state.get("position")
     if managed and managed.get("forward_test") and management["action"] in ("HOLD", "DATA_GAP"):
         management["premium_weakness"] = trial_premium_weakness(snapshot, managed, config.rules)
+        management["protected_alignment"] = managed["side"] * price["p"]
+        management["regime"] = price["regime"]
     blocked = (
         state.get("position")
         or state.get("migration_blocker")
@@ -4153,6 +4362,11 @@ def process_scan(raw_snapshot, prior_state, config=ScanConfig(), model=None):
         if release_entry_allowed(config, model, snapshot)
         else "ENTRY_DISABLED",
     }
+    for key, setup in price["setups"].items():
+        if setup["status"] in terminal:
+            price["setups"][key] = {
+                field: setup[field] for field in ("id", "episode", "status", "anchor", "origin", "b", "side", "pattern")
+            }
     return state, decision, audit, events
 
 
@@ -4369,18 +4583,31 @@ def warmup_for(state, feed, opens, errors):
         cached.clear()
         cached["session"] = key
     if feed.source in cached:
-        return cached[feed.source]
-    previous = optional_call(errors, "prior_session", feed.previous_session, opens.date())
-    if not previous:
-        return None
-    day, (left, right) = previous
-    raw = optional_call(errors, "prior_spot_candles", feed.historical, INDEX, "minutes/1", day, day)
-    if raw is None:
-        return None
+        value = cached[feed.source]
+        if "bars_by_width" in value:
+            return value
+        left, right = timestamp(value["opens"]), timestamp(value["closes"])
+        raw = value["bars"]
+    else:
+        previous = optional_call(errors, "prior_session", feed.previous_session, opens.date())
+        if not previous:
+            return None
+        day, (left, right) = previous
+        raw = optional_call(errors, "prior_spot_candles", feed.historical, INDEX, "minutes/1", day, day)
+        if raw is None:
+            return None
     valid = optional_call(errors, "prior_candle_schema", clip_bars, raw, left, right)
     if not valid:
         return None
-    value = {"opens": iso(left), "closes": iso(right), "bars": [bar.serialize() for bar in valid]}
+    rules = Rules()
+    value = {
+        "opens": iso(left),
+        "closes": iso(right),
+        "bars_by_width": {
+            str(width): [bar.serialize() for bar in aggregate(valid, left, width)[-(length + limit + 3) :]]
+            for width, length, limit in ((3, rules.atr3, rules.ref3), (10, rules.atr10, rules.ref10))
+        },
+    }
     cached[feed.source] = value
     return value
 
@@ -4404,7 +4631,96 @@ def upcoming_session(state, feed, day, expiry, errors):
     return None
 
 
+def option_snapshot(state, feed, expiry, listed, spot, slot, clock, errors):
+    """Retry within this slot, then keep comparable OI on the recovered route."""
+    grid = sorted({item["strike"] for item in listed})
+    wing = window_for(grid, spot.price)
+    if not wing:
+        errors["current_chain"] = "STRIKE_WINDOW_UNAVAILABLE"
+        return None, []
+    atm = nearest(grid, spot.price)
+    center = grid.index(atm)
+    # Retain one adjacent strike beyond the trading wing for ATM drift.
+    band = set(grid[max(0, center - 4) : center + 5])
+    position = state.get("position") or {}
+    locked = position.get("instrument_key") if position.get("expiry") == expiry else None
+    contracts = [item for item in listed if item["strike"] in band or item["instrument_key"] == locked]
+    candidates = {
+        (strike, leg)
+        for side, leg in ((1, "CE"), (-1, "PE"))
+        for strike in strike_candidates(grid, spot.price, side)
+    }
+    previous = next(
+        (item for item in reversed(state.get("captures", [])) if item["source"] == feed.source
+         and item["expiry"] == expiry and slot - INTERVAL <= timestamp(item["received_at"]) < slot),
+        {},
+    )
+    primary = ("OPTION_CHAIN", "OPTION_CHAIN", "FULL_MARKET_QUOTES")
+    fallback = ("FULL_MARKET_QUOTES", "OPTION_CHAIN", "OPTION_CHAIN")
+    routes = fallback if previous.get("oi_basis") == "FULL_MARKET_QUOTES" else primary
+    trace = []
+    deadline = min(slot + INTERVAL, spot.at + timedelta(seconds=Rules().fresh))
+    for route in routes:
+        # All HTTP operations are capped at seven seconds. Leave the quote
+        # refresh its own budget before accepting a new entry.
+        if clock() + timedelta(seconds=14) > deadline:
+            break
+        started = perf_counter()
+        attempt = {"route": route}
+        try:
+            raw = (
+                feed.chain(expiry, contracts, clock) if route == "OPTION_CHAIN"
+                else feed.chain_from_quotes(expiry, contracts, clock, slot)
+            )
+            raw = trial_chain_metadata(raw)
+            at = capture_time(raw)
+            if not slot <= at <= clock() <= deadline:
+                raise ScannerError("CHAIN_OUTSIDE_CURRENT_SCAN_WINDOW")
+            chain = Chain.read(raw)
+            leg = chain.legs
+            complete = {
+                strike for strike in wing
+                if all((item := leg.get((strike, kind))) and item.oi is not None and midpoint(item) is not None
+                       for kind in LEGS)
+            }
+            if len(complete) < Rules().oi_pairs or atm not in complete or not {
+                strike for strike, _ in candidates
+            } <= complete:
+                raise ScannerError("INCOMPLETE_FRESH_OPTION_PAIRS")
+        except INPUT_ERRORS as exc:
+            attempt["status"] = str(exc) if isinstance(exc, ScannerError) else type(exc).__name__
+            attempt["ms"] = round((perf_counter() - started) * 1000)
+            trace.append(attempt)
+            continue
+        attempt.update(status="OK", ms=round((perf_counter() - started) * 1000),
+                       http_age_seconds=raw.get("http_age_seconds"))
+        trace.append(attempt)
+        rows = list(record_rows(raw).values())
+        need = [
+            row["instrument_key"] for row in rows
+            if ((row["strike"], row["side"]) in candidates or row["instrument_key"] == locked)
+            and not fresh_greeks(row, slot, clock())
+        ]
+        if need and clock() + timedelta(seconds=14) <= deadline:
+            started = perf_counter()
+            extra = optional_call(errors, "option_greeks", feed.option_greeks, need, clock)
+            extra = {key: row for key, row in (extra or {}).items() if fresh_greeks(row, slot, clock())}
+            trace.append({"route": "OPTION_GREEKS",
+                          "status": errors.get("option_greeks", "OK" if extra else "NO_VALID_GREEKS"),
+                          "ms": round((perf_counter() - started) * 1000)})
+            if extra:
+                raw = {**raw, "rows": [{**row, **extra.get(row["instrument_key"], {})} for row in rows]}
+        return raw, trace
+    errors["current_chain"] = trace[-1]["status"] if trace else "NO_CHAIN_TIME_BUDGET"
+    return None, trace
+
+
+def sort_closed_candles(rows, cutoff):
+    return [row for at, row in sorted((timestamp(row[0]), row) for row in rows) if at < cutoff]
+
+
 def collect_snapshot(state, feed, opens, closes, dispatch, clock):
+    started = perf_counter()
     errors = {}
     slot = min(slot_at(opens, dispatch), slot_at(opens, closes))
     position = state.get("position")
@@ -4425,6 +4741,10 @@ def collect_snapshot(state, feed, opens, closes, dispatch, clock):
                 optional_call, errors, "position_quote", quote_snapshot, feed, [INDEX, instrument], clock
             )
         captured = {name: f.result() for name, f in futures.items()}
+    for field in ("bars", "option_minutes"):
+        if captured.get(field):
+            ordered = optional_call(errors, field + "_order", sort_closed_candles, captured[field], slot)
+            captured[field] = ordered if ordered is not None else captured[field]
     frame = {
         "opens": iso(opens),
         "closes": iso(closes),
@@ -4434,6 +4754,7 @@ def collect_snapshot(state, feed, opens, closes, dispatch, clock):
         "tier": FULL_TIER,
         "spot_minutes": captured["bars"] or [],
         "option_minutes": captured.get("option_minutes") or [],
+        "candidate_minutes": {},
         "opening_map": state.get("map"),
         "adapter_errors": errors,
     }
@@ -4443,10 +4764,13 @@ def collect_snapshot(state, feed, opens, closes, dispatch, clock):
     directory = captured["directory"]
     if directory:
         expiry, listed = directory
-        chain = optional_call(errors, "current_chain", feed.chain, expiry, listed, clock)
+        spot_for_chain = fresh_read(frame.get("spot"), "last_price", slot, clock(), Rules())
+        chain, trace = option_snapshot(state, feed, expiry, listed, spot_for_chain, slot, clock, errors) if (
+            spot_for_chain and slot < min(closes, instant(opens.date(), 15, 0))
+        ) else (None, [])
         calls = {row["strike"] for row in listed if row["side"] == "CE"}
         puts = {row["strike"] for row in listed if row["side"] == "PE"}
-        frame.update(chain=chain, listed_grid=sorted(calls & puts))
+        frame.update(chain=chain, listed_grid=sorted(calls & puts), chain_transport=trace)
         if chain and not any(
             row.get("greeks_at") and row.get("tick_size") for row in record_rows(chain).values()
         ):
@@ -4465,12 +4789,13 @@ def collect_snapshot(state, feed, opens, closes, dispatch, clock):
                 greek_at = row.get("greeks_at")
                 greek_basis = "PROVIDER_TIMESTAMP"
                 if greek_at is None and manual and feed.source == "UPSTOX":
-                    greek_at, greek_basis = iso(capture_time(chain)), "UPSTOX_CHAIN_RECEIPT"
+                    greek_at = row.get("greeks_received_at") or iso(capture_time(chain))
+                    greek_basis = "UPSTOX_GREEKS_RECEIPT" if row.get("greeks_received_at") else "UPSTOX_CHAIN_RECEIPT"
                 q = {
                     **q,
                     "contract": {
-                        "delta": row["delta"],
-                        "gamma": row["gamma"],
+                        "delta": row.get("delta"),
+                        "gamma": row.get("gamma"),
                         "tick": row.get("tick_size"),
                         "iv": row.get("iv"),
                         "greeks_at": greek_at,
@@ -4511,31 +4836,14 @@ def collect_snapshot(state, feed, opens, closes, dispatch, clock):
     if keys:
         with ThreadPoolExecutor(max_workers=4) as workers:
             data = workers.map(lambda key: optional_call(errors, "candles_" + key, feed.candles, key), keys)
-            frame["candidate_minutes"] = {key: raw or [] for key, raw in zip(keys, data)}
+            for key, raw in zip(keys, data):
+                valid = optional_call(errors, "candidate_schema_" + key, clip_bars, raw or [], opens, slot)
+                frame["candidate_minutes"][key] = [b.serialize() for b in (valid or []) if b.volume > 0][-5:]
     frame["prior_session"] = warmup_for(state, feed, opens, errors)
     if position:
         frame["next_session"] = upcoming_session(state, feed, opens.date(), position.get("expiry"), errors)
+    frame["collection_ms"] = round((perf_counter() - started) * 1000)
     return frame
-
-
-def frame_priority(frame, captures):
-    """Prefer a usable same-provider entry tape, then prefer a continuous spot tape."""
-    try:
-        snapshot = normalize_snapshot(frame)
-        at, slot = snapshot["now"], snapshot["scan"]
-        spot = fresh_read(frame.get("spot"), "last_price", slot, at, Rules())
-        complete = bool(
-            snapshot["bars"]
-            and snapshot["bars"][-1].start + MINUTE == slot
-            and len(snapshot["bars"]) * MINUTE == slot - snapshot["open"]
-        )
-        if complete and spot and frame.get("chain"):
-            _, reason = calculate_oi_evidence(snapshot, captures, spot.price, Rules())
-            if reason is None:
-                return 3
-        return 2 if complete else 1 if snapshot["bars"] else 0
-    except INPUT_ERRORS:
-        return 0
 
 
 def live(state, preopen, clock, mode):
@@ -4589,8 +4897,7 @@ def live(state, preopen, clock, mode):
     if dispatch >= closes and not state.get("position"):
         return {"decision": "SESSION_ENDED"}
 
-    # Gather both feeds to retain provider-local baselines. Use the locked
-    # provider for any tracked position's contract and spot observations.
+    # Keep position management on the recorded provider, including migrated positions.
     frames = []
     for feed in feeds:
         frame = optional_call(
@@ -4611,8 +4918,7 @@ def live(state, preopen, clock, mode):
         )
     p = state.get("position") or {}
     locked = next((f for f in frames if f.get("source") == p.get("provider")), None)
-    primary = max(frames, key=lambda candidate: frame_priority(candidate, state.get("captures", [])))
-    frame = locked or primary
+    frame = locked or frames[0]
     prior_price = state.get("price") or {}
     if (
         not p
@@ -4638,19 +4944,6 @@ def live(state, preopen, clock, mode):
     )
     state.clear()
     state.update(next_state)
-    for f in frames:
-        if f is frame or not f.get("chain"):
-            continue
-        chain = f["chain"]
-        received = timestamp(chain["received_at"])
-        slot = slot_at(opens, dispatch)
-        captures = state.setdefault("captures", [])
-        if slot <= received < slot + INTERVAL and not any(
-            row["source"] == chain["source"] and slot_at(opens, timestamp(row["received_at"])) == slot
-            for row in captures
-        ):
-            captures.append(chain)
-            del captures[:-8]
     return {
         **decision,
         "engine_audit": audit,
@@ -4698,8 +4991,8 @@ def legacy_frame(record, comparison=True):
 
 
 def replay_file(path, comparison):
-    records = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-    snapshots = [frame for record in records if (frame := legacy_frame(record, comparison))]
+    with path.open(encoding="utf-8") as stream:
+        snapshots = [frame for record in iter_audit_rows(stream) if (frame := legacy_frame(record, comparison))]
     _, results = replay_session(snapshots)
     counts = {}
     for outcome in results:
@@ -4731,6 +5024,7 @@ def record_forward_fill(state, position_id, premium, now):
 
 
 def run_cli(args):
+    started = perf_counter()
     mode = os.environ.get("V146_MODE", "live")
     if mode not in ("live", "shadow"):
         raise ScannerError("INVALID_MODE")
@@ -4789,7 +5083,9 @@ def run_cli(args):
         result = live(state, args.preopen, lambda: datetime.now(IST), mode)
         if mode == "live" and args.scan:
             stage_alerts(state, token, datetime.now(IST), arm=False)
+    before_save = perf_counter()
     save(path, state)
+    saved = perf_counter()
     entry_mode = (result.get("engine_audit") or {}).get("entry_mode", "ENTRY_DISABLED")
     record = {
         "version": VERSION,
@@ -4797,6 +5093,10 @@ def run_cli(args):
         "mode": mode,
         "at": iso(now),
         "code_hash": CODE_HASH,
+        "runtime_ms": {
+            "through_state_persistence": round((saved - started) * 1000),
+            "state_persistence": round((saved - before_save) * 1000),
+        },
         **result,
     }
     record_audit(log, record)

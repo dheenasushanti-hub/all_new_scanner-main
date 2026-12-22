@@ -46,6 +46,13 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /market_scanner.py
+            /.github/workflows/market-scanner.yml
+            /state/*.json
+            /audit/market_scan_v2_live_*.jsonl
       - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
@@ -55,9 +62,9 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git branch --show-current)" = "$DEFAULT_BRANCH"
-          git fetch origin "$DEFAULT_BRANCH"
+          git fetch --depth=1 origin "$DEFAULT_BRANCH"
           test "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)"
-          test "$(python market_scanner.py --version)" = "2.0.2"
+          test "$(python market_scanner.py --version)" = "2.1.0"
           python -m py_compile market_scanner.py
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
