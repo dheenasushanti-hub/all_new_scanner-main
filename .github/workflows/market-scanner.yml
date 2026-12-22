@@ -1,4 +1,4 @@
-name: NIFTY scanner v148
+name: NIFTY scanner v2
 
 on:
   workflow_call:
@@ -8,16 +8,21 @@ on:
         required: true
       verified_id:
         type: string
+      fill_premium:
+        type: string
   workflow_dispatch:
     inputs:
       operation:
         description: Scanner operation
         type: choice
-        options: [scan, preopen, reconcile_flat, requeue_alert]
+        options: [scan, preopen, reconcile_flat, requeue_alert, record_fill]
         default: scan
         required: true
       verified_id:
         description: Verified position or alert ID
+        type: string
+      fill_premium:
+        description: Actual manual entry premium for record_fill
         type: string
 
 permissions:
@@ -35,7 +40,7 @@ jobs:
       V146_MODE: live
       STATE_FILE: state/market_state_v145_live.json
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-      NOTIFICATION_CLAIM_TOKEN: ${{ github.run_id }}:${{ github.run_attempt }}:v148
+      NOTIFICATION_CLAIM_TOKEN: ${{ github.run_id }}:${{ github.run_attempt }}:v2
       OPERATION: ${{ inputs.operation }}
     steps:
       - uses: actions/checkout@v6
@@ -52,7 +57,7 @@ jobs:
           test "$(git branch --show-current)" = "$DEFAULT_BRANCH"
           git fetch origin "$DEFAULT_BRANCH"
           test "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)"
-          test "$(python market_scanner.py --version)" = "148.2.0"
+          test "$(python market_scanner.py --version)" = "2.0.2"
           python -m py_compile market_scanner.py
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
@@ -65,6 +70,7 @@ jobs:
           NSE_GATEWAY_TOKEN: ${{ secrets.NSE_GATEWAY_TOKEN }}
           ROUND_TRIP_POINTS: ${{ vars.ROUND_TRIP_POINTS || '0.75' }}
           VERIFIED_ID: ${{ inputs.verified_id }}
+          FILL_PREMIUM: ${{ inputs.fill_premium }}
         shell: bash
         run: |
           set -euo pipefail
@@ -73,6 +79,7 @@ jobs:
             preopen) python market_scanner.py --preopen ;;
             reconcile_flat) MANUAL_FLAT_CONFIRMED=1 python market_scanner.py --reconcile-flat "$VERIFIED_ID" ;;
             requeue_alert) MANUAL_ALERT_UNDELIVERED_CONFIRMED=1 python market_scanner.py --requeue-alert "$VERIFIED_ID" ;;
+            record_fill) python market_scanner.py --record-fill "$VERIFIED_ID" --fill-premium "$FILL_PREMIUM" ;;
             *) exit 1 ;;
           esac
 
@@ -84,10 +91,10 @@ jobs:
           set -euo pipefail
           if [[ -f "$STATE_FILE" ]]; then git add -f -- "$STATE_FILE"; fi
           shopt -s nullglob
-          audits=(audit/market_scan_v148_live_*.jsonl)
+          audits=(audit/market_scan_v2_live_*.jsonl)
           if (( ${#audits[@]} )); then git add -f -- "${audits[@]}"; fi
           if ! git diff --cached --quiet; then
-            git commit -m "Persist v148 live state and audit"
+            git commit -m "Persist v2 live state and audit"
             git push origin "HEAD:$DEFAULT_BRANCH"
           fi
 
@@ -101,7 +108,7 @@ jobs:
           python market_scanner.py --arm-delivery
           git add -f -- "$STATE_FILE"
           if ! git diff --cached --quiet; then
-            git commit -m "Arm v148 SMTP delivery"
+            git commit -m "Arm v2 SMTP delivery"
             git push origin "HEAD:$DEFAULT_BRANCH"
           fi
 
@@ -125,6 +132,6 @@ jobs:
           set -euo pipefail
           if [[ -f "$STATE_FILE" ]]; then git add -f -- "$STATE_FILE"; fi
           if ! git diff --cached --quiet; then
-            git commit -m "Persist v148 SMTP outcome"
+            git commit -m "Persist v2 SMTP outcome"
             git push origin "HEAD:$DEFAULT_BRANCH"
           fi
