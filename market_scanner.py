@@ -4655,16 +4655,25 @@ def option_snapshot(state, feed, expiry, listed, spot, slot, clock, errors):
          and item["expiry"] == expiry and slot - INTERVAL <= timestamp(item["received_at"]) < slot),
         {},
     )
-    primary = ("OPTION_CHAIN", "OPTION_CHAIN", "FULL_MARKET_QUOTES")
-    fallback = ("FULL_MARKET_QUOTES", "OPTION_CHAIN", "OPTION_CHAIN")
-    routes = fallback if previous.get("oi_basis") == "FULL_MARKET_QUOTES" else primary
+    routes = (
+        ["FULL_MARKET_QUOTES", "OPTION_CHAIN", "OPTION_CHAIN"]
+        if previous.get("oi_basis") == "FULL_MARKET_QUOTES"
+        else ["OPTION_CHAIN", "OPTION_CHAIN", "FULL_MARKET_QUOTES"]
+    )
     trace = []
     deadline = min(slot + INTERVAL, spot.at + timedelta(seconds=Rules().fresh))
-    for route in routes:
+    request_budget = timedelta(seconds=7)
+    while routes:
         # All HTTP operations are capped at seven seconds. Leave the quote
         # refresh its own budget before accepting a new entry.
-        if clock() + timedelta(seconds=14) > deadline:
+        now = clock()
+        if now + 2 * request_budget > deadline:
             break
+        # After the first primary failure, preserve room for Full Quotes,
+        # supplementary Greeks and the refresh before retrying the primary.
+        if routes == ["OPTION_CHAIN", "FULL_MARKET_QUOTES"] and now + 4 * request_budget > deadline:
+            routes.reverse()
+        route = routes.pop(0)
         started = perf_counter()
         attempt = {"route": route}
         try:
@@ -4701,7 +4710,7 @@ def option_snapshot(state, feed, expiry, listed, spot, slot, clock, errors):
             if ((row["strike"], row["side"]) in candidates or row["instrument_key"] == locked)
             and not fresh_greeks(row, slot, clock())
         ]
-        if need and clock() + timedelta(seconds=14) <= deadline:
+        if need and clock() + 2 * request_budget <= deadline:
             started = perf_counter()
             extra = optional_call(errors, "option_greeks", feed.option_greeks, need, clock)
             extra = {key: row for key, row in (extra or {}).items() if fresh_greeks(row, slot, clock())}
