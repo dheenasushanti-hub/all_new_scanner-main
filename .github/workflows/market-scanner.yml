@@ -1,4 +1,4 @@
-name: NIFTY scanner v2
+name: NIFTY scanner v3 candidate
 
 on:
   workflow_call:
@@ -38,9 +38,11 @@ jobs:
       cancel-in-progress: false
     env:
       V146_MODE: live
+      # Live email trial enabled by default. Explicit repository/environment variable 0 pauses new entries.
+      NIFTY_V3_APPROVE_ENTRIES: ${{ vars.NIFTY_V3_APPROVE_ENTRIES || '1' }}
       STATE_FILE: state/market_state_v145_live.json
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-      NOTIFICATION_CLAIM_TOKEN: ${{ github.run_id }}:${{ github.run_attempt }}:v2
+      NOTIFICATION_CLAIM_TOKEN: ${{ github.run_id }}:${{ github.run_attempt }}:v3
       OPERATION: ${{ inputs.operation }}
     steps:
       - uses: actions/checkout@v6
@@ -64,7 +66,7 @@ jobs:
           test "$(git branch --show-current)" = "$DEFAULT_BRANCH"
           git fetch --depth=1 origin "$DEFAULT_BRANCH"
           test "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)"
-          test "$(python market_scanner.py --version)" = "2.1.0"
+          test "$(python market_scanner.py --version)" = "3.0.0-rc1"
           python -m py_compile market_scanner.py
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
