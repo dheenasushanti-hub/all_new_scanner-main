@@ -66,7 +66,7 @@ jobs:
           test "$(git branch --show-current)" = "$DEFAULT_BRANCH"
           git fetch --depth=1 origin "$DEFAULT_BRANCH"
           test "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)"
-          test "$(python market_scanner.py --version)" = "3.0.0-rc1"
+          test "$(python market_scanner.py --version)" = "3.2.0-rc1"
           python -m py_compile market_scanner.py
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
@@ -75,9 +75,6 @@ jobs:
         id: scanner
         env:
           UPSTOX_ANALYTICS_TOKEN: ${{ secrets.UPSTOX_ANALYTICS_TOKEN }}
-          NSE_GATEWAY_URL: ${{ vars.NSE_GATEWAY_URL }}
-          NSE_GATEWAY_TOKEN: ${{ secrets.NSE_GATEWAY_TOKEN }}
-          ROUND_TRIP_POINTS: ${{ vars.ROUND_TRIP_POINTS || '0.75' }}
           VERIFIED_ID: ${{ inputs.verified_id }}
           FILL_PREMIUM: ${{ inputs.fill_premium }}
         shell: bash

@@ -25,13 +25,12 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-VERSION = "3.0.0-rc1"
+VERSION = "3.2.0-rc1"
 STATE_SCHEMA = "145.0.0"
 IST = timezone(timedelta(hours=5, minutes=30))
 MINUTE = timedelta(minutes=1)
 INTERVAL = 3 * MINUTE
 INDEX = "NSE_INDEX|Nifty 50"
-VIX = "NSE_INDEX|India VIX"
 LEGS = ("CE", "PE")
 V2_SCHEMA = 2
 OPENING_REFERENCE_WING = 10
@@ -338,8 +337,8 @@ class Feed:
         payload, cache_age = self.response("/v2/option/chain", {"instrument_key": INDEX, "expiry_date": expiry})
         received = clock()
         age = 0 if cache_age is None else optional(cache_age, minimum=0)
-        if age is None or age > Rules().fresh:
-            raise ScannerError("CHAIN_HTTP_AGE_EXCEEDS_FRESHNESS_OR_INVALID")
+        if age is None:
+            raise ScannerError("CHAIN_HTTP_AGE_INVALID")
         rows, duplicates = {}, set()
         for strike in payload:
             if strike.get("underlying_key") != INDEX or strike.get("expiry") != expiry:
@@ -369,12 +368,24 @@ class Feed:
         rows = [row for key, row in rows.items() if key not in duplicates]
         if not rows:
             raise ScannerError("EMPTY_CHAIN")
-        dated = [timestamp(row["market_at"]) for row in rows if row["market_at"] is not None]
+        fresh = []
         window_start = received - timedelta(seconds=Rules().fresh)
-        if any(not window_start <= at <= received for at in dated):
-            raise ScannerError("STALE_OR_FUTURE_CHAIN_FIELDS")
-        if age and len(dated) != len(rows):
-            raise ScannerError("CACHED_CHAIN_MARKET_TIME_UNVERIFIED")
+        for row in rows:
+            value = row["market_at"]
+            if value is None:
+                if not age:
+                    fresh.append(row)
+                continue
+            try:
+                if window_start <= timestamp(value) <= received:
+                    fresh.append(row)
+            except INPUT_ERRORS:
+                continue
+        if not fresh:
+            reason = "CACHED_CHAIN_MARKET_TIME_UNVERIFIED" if age else "STALE_OR_FUTURE_CHAIN_FIELDS"
+            raise ScannerError(reason)
+        rows = fresh
+        dated = [timestamp(row["market_at"]) for row in rows if row["market_at"] is not None]
         return {
             "source": self.source,
             "expiry": expiry,
@@ -439,7 +450,7 @@ class Feed:
                 continue
             if key in result:
                 duplicates.add(key)
-            if key in {INDEX, VIX}:
+            if key == INDEX:
                 price = optional(row.get("last_price"), minimum=0.01)
                 quote_data = {"last_price": price}
             else:
@@ -719,8 +730,8 @@ def forward_test_message(item, sender, recipient):
                 f"Spot at entry {p.get('entry_spot', 'unavailable')}",
                 f"Indicative premium T1/T2 {p.get('premium_targets', 'unavailable')} (projection, not fill)",
                 f"Setup {p.get('pattern', item['reason'])}",
-                f"T1 NIFTY {p['target']:g}. Close 50% and set the remaining premium SL 12 points below the T1 premium.",
-                f"T2 NIFTY {p['target2']:g}. Close the remaining half.",
+                f"T1 NIFTY reference {p['target']:g}. On the T1 bid alert, close 50% and raise the remaining SL to the planned T1 premium.",
+                f"T2 NIFTY reference {p['target2']:g}. The second objective may extend while the runner is active.",
             )
         )
     elif kind == "T1":
@@ -750,44 +761,67 @@ def forward_test_message(item, sender, recipient):
     return message
 
 
+def defer_unsent(state, item, now):
+    if entry_delivery_expired(item, now):
+        expire_unattempted_entry(state, item, now)
+        return
+    for field in ("claim", "attempted_at", "smtp_stage"):
+        item.pop(field, None)
+    item["status"] = "PENDING"
+
+
 def deliver(state: dict, path: Path, token: str) -> int:
-    ready = [
-        item
-        for item in state["outbox"]
-        if item.get("claim") == token
-        and item.get("status") == "DELIVERY_UNCERTAIN"
-        and item.get("smtp_stage") == "ARMED_NO_NETWORK"
-    ]
+    outbox = state["outbox"]
+    ready = [item for item in outbox if item.get("claim") == token
+             and item.get("status") == "DELIVERY_UNCERTAIN"
+             and item.get("smtp_stage") == "ARMED_NO_NETWORK"]
     if not ready:
         return 0
     sender, recipient, secret = (
         os.environ.get(name) for name in ("EMAIL_SENDER", "EMAIL_RECEIVER", "EMAIL_PASSWORD")
     )
     if not all((sender, recipient, secret)):
+        for item in ready:
+            defer_unsent(state, item, datetime.now(IST))
+        save(path, state)
         raise ScannerError("SMTP_CONFIGURATION_MISSING")
     failed = False
     for item in ready:
-        if entry_delivery_expired(item, datetime.now(IST)):
-            item["smtp_stage"] = "EXPIRED_AFTER_ARM_RECONCILE"
+        now = datetime.now(IST)
+        if item.get("status") != "DELIVERY_UNCERTAIN":
+            continue
+        if entry_delivery_expired(item, now):
+            expire_unattempted_entry(state, item, now)
+            save(path, state)
+            continue
+        index = outbox.index(item)
+        earlier = [event for event in outbox[:index] if event["position"]["id"] == item["position"]["id"]]
+        if any(event["kind"] == "ENTRY" and event.get("status") == "EXPIRED" for event in earlier):
+            item.update(status="EXPIRED", expired_at=iso(now), smtp_stage="ENTRY_NEVER_SUBMITTED")
+            save(path, state)
+            continue
+        if any(event.get("status") in ("PENDING", "CLAIMED", "DELIVERY_UNCERTAIN") for event in earlier):
+            defer_unsent(state, item, now)
             save(path, state)
             continue
         message = delivery_message(item, sender, recipient)
-        # Persist this marker locally as well as the previously committed
-        # uncertain state. A failed persistence step cannot cause a resend.
-        item["smtp_stage"] = "LOCAL_SEND_STARTED"
-        save(path, state)
+        submitted = False
         try:
-            with smtplib.SMTP_SSL(
-                "smtp.gmail.com", 465, timeout=20, context=ssl.create_default_context()
-            ) as smtp:
+            with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20, context=ssl.create_default_context()) as smtp:
                 smtp.login(os.environ.get("EMAIL_USERNAME") or sender, secret)
+                item["smtp_stage"] = "LOCAL_SEND_STARTED"
+                save(path, state)
+                submitted = True
                 if smtp.send_message(message):
                     raise ScannerError("SMTP_RECIPIENT_REJECTED")
         except (smtplib.SMTPException, OSError, ScannerError) as error:
+            if not submitted:
+                defer_unsent(state, item, datetime.now(IST))
             item["smtp_error_type"] = type(error).__name__
             failed = True
         else:
-            item.update(status="SENT", smtp_stage="ACCEPTED_BY_SMTP", sent_at=datetime.now(IST).isoformat())
+            item.update(status="SENT", smtp_stage="ACCEPTED_BY_SMTP", sent_at=iso(datetime.now(IST)))
+            item.pop("smtp_error_type", None)
         save(path, state)
     return int(failed)
 
@@ -907,7 +941,7 @@ def record_audit(log: Path, record: dict) -> None:
 
 @dataclass(frozen=True)
 class Rules:
-    version: str = "nifty-v3-unified-reference"
+    version: str = "nifty-structure-and-option-alerts"
     fresh: int = 60
     oi_min_seconds: int = 150
     oi_max_seconds: int = 210
@@ -928,11 +962,7 @@ def fingerprint(*values) -> str:
 @dataclass(frozen=True)
 class ScanConfig:
     rules: Rules = Rules()
-    pathway: str = "micro"
     mode: str = "shadow"
-    risk: dict | None = None
-    release: dict | None = None
-    forward_test: bool = False
 
 
 def slot_at(opens, at):
@@ -1017,10 +1047,9 @@ def normalize_snapshot(raw):
 # Unified causal price, contract and position decision engine.
 # All detection scores are heuristics, not probabilities.
 FULL_TIER = "timestamped_level1_chain_and_candles"
-MODEL = LIVE_RISK = RELEASE_APPROVAL = None
 STOP_POINTS = 12.0
 ENTRY_APPROVAL_ENV = "NIFTY_V3_APPROVE_ENTRIES"
-ENGINE_SCHEMA = 3
+ENGINE_SCHEMA = 4
 
 
 def fresh_read(raw, key, slot, at, rules):
@@ -1076,298 +1105,451 @@ def directional_extent(bar, side):
 
 
 def local_pivots(bars, side, radius=1):
-    """Return extrema at i only when both neighboring windows are closed."""
+    """Use only pivots whose right-side candles were observed closed."""
     result = []
-    for i in range(radius, len(bars)-radius):
-        val = directional_extent(bars[i], side)
-        if val > max(directional_extent(x, side) for x in bars[i-radius:i]) and val >= max(
-                directional_extent(x, side) for x in bars[i+1:i+radius+1]):
-            result.append((i, side*val))
+    for i in range(radius, len(bars) - radius):
+        value = directional_extent(bars[i], side)
+        if (value > max(directional_extent(b, side) for b in bars[i-radius:i])
+                and value >= max(directional_extent(b, side) for b in bars[i+1:i+radius+1])):
+            result.append((i, side * value))
     return result
 
 
-def scales(bars, prior):
-    if len(bars) < 3:
-        return None
-    tail = bars[-30:]
-    tr = [max(b.high-b.low, abs(b.high-a.close), abs(b.low-a.close)) for a,b in pairwise(tail)]
-    intraday = median(tr)
-    # prior 3-minute candles warm the open without requiring a full 15-minute bar.
-    three = [b.high-b.low for b in prior.get(3, [])[-8:]]
-    complete = [max(x.high for x in tail[i:i+3])-min(x.low for x in tail[i:i+3])
-                for i in range(0,len(tail)-2,3)]
-    a = median((three+complete)[-10:]) if three or complete else intraday*1.8
-    a10 = median([b.high-b.low for b in prior.get(10, [])[-6:]] +
-                 [max(x.high for x in tail[i:i+10])-min(x.low for x in tail[i:i+10])
-                  for i in range(0,len(tail)-9,10)]) if prior.get(10) or len(tail)>=10 else a*1.8
-    return max(1.0,a), max(1.0,intraday), max(a,a10)
+def level_zone(scale):
+    return min(20.0, max(10.0, 0.5 * scale))
 
 
-def broad_context(bars, scale, previous=0):
-    z=bars[-30:]
-    net=z[-1].close-z[0].open
-    travel=sum(abs(b.close-a.close) for a,b in pairwise(z))
-    efficiency=abs(net)/max(travel,0.01)
-    h=max(b.high for b in z); l=min(b.low for b in z)
-    first=z[:max(2,len(z)//2)];second=z[max(2,len(z)//2):] or z[-1:]
-    shift=median([b.close for b in second])-median([b.close for b in first])
-    # Require displacement and persistent shift; a single opposing candle cannot flip the label.
-    proposed=1 if net>0.7*scale and shift>0.25*scale else -1 if net<-0.7*scale and shift<-0.25*scale else 0
-    if proposed==0 and previous and previous*net>=-0.5*scale:
-        protected=previous
-    elif previous and proposed==-previous and abs(shift)<0.55*scale:
-        protected=previous
-    else:
-        protected=proposed
-    regime=("BULLISH" if proposed==1 else "BEARISH" if proposed==-1 else "SIDEWAYS")
-    if efficiency<0.18 and abs(shift)<0.5*scale:regime="SIDEWAYS"
-    return dict(regime=regime, protected=protected, displacement=net, efficiency=efficiency,
-                zone_width=h-l, median_shift=shift)
+def scales(bars, prior, opens):
+    one = [max(b.high - b.low, abs(b.high - a.close), abs(b.low - a.close))
+           for a, b in pairwise(bars[-24:]) if b.start - a.start == MINUTE]
+    minute_range = max(1.0, median(one)) if one else 1.0
+    ranges = {}
+    for width, warm, fallback in ((3, 8, 1.8), (10, 5, 3.5)):
+        current = aggregate(bars[-40:], opens, width)
+        source = (prior.get(width, [])[-warm:] + current)[-warm:]
+        ranges[width] = median([b.high - b.low for b in source]) if source else minute_range * fallback
+    return max(minute_range, ranges[3]), minute_range, max(ranges.values())
 
 
-def price_geometry(bars, prior, side, spot, anchor, a, a10, pattern, levels=(), regime=None):
-    """Target levels use already-known 3/10m swings and measured local expansion.
-    Projections are explicitly labelled; no target is a predicted realized fill.
-    """
-    # Prior meaningful extremes plus causal pivots. 3-min bars are grouped by session.
-    three=aggregate(bars,bars[0].start,3)
-    ten=aggregate(bars,bars[0].start,10)
-    values=[]
-    for series,width in ((three,3),(ten,10)):
-        for _,v in local_pivots(series[-24:],side):
-            values.append((v,f"{width}M_SWING"))
-        if len(series)>=2:
-            values.append((side*max(directional_extent(b,side) for b in series[-12:]),f"{width}M_EXTREME"))
-    for k,series in prior.items():
-        if series:
-            values.append((side*max(directional_extent(b,side) for b in series),f"PRIOR_{k}M_EXTREME"))
-    # Distinguish marginal intra-zone obstacles from credible structural objectives.
-    offsets=sorted((side*(v-spot),v,label) for v,label in values if side*(v-spot)>=0.25*a)
-    # An OI barrier is potential, not proven. Use it in audit/ranking rather than fabricate targets.
-    near_oi=sorted(side*(v-spot) for v in levels if side*(v-spot)>0)
-    close=bars[-1].close
-    local=bars[-min(20,len(bars)):]
-    swing=max(b.high for b in local)-min(b.low for b in local)
-    measured=max(1.05*a,min(2.5*a,0.6*swing))
-    if offsets:
-        d1,v1,b1=offsets[0]
-        # A known nearby obstacle is not ignored merely to get a bigger target.
-        if d1>1.75*a:
-            d1=0.8*a;v1=spot+side*d1;b1="MEASURED_LOCAL_OBJECTIVE"
-    else:
-        d1=max(0.7*a,0.5*measured);v1=spot+side*d1;b1="MEASURED_LOCAL_OBJECTIVE"
-    farther=[(d,v,l) for d,v,l in offsets if d>=d1+0.45*a]
-    if farther and farther[0][0]<=3*a:
-        d2,v2,b2=farther[0]
-    else:
-        d2=max(d1+0.6*a,measured);v2=spot+side*d2;b2="MEASURED_EXTENSION"
-    range_pos=None
-    if regime=="SIDEWAYS" and pattern not in ("RANGE_BREAKOUT","OPENING_EXPANSION"):
-        # A range-edge reaction is a bounded excursion until the far edge is accepted.
-        # Never project a breakout past a known range simply to enlarge a target.
-        box=bars[-min(30,len(bars)):]
-        near=side*min(-directional_extent(b,-side) for b in box)
-        far=side*max(directional_extent(b,side) for b in box)
-        space=side*(far-near)
-        range_pos=side*(spot-near)/max(space,0.01)
-        to_far=side*(far-spot)
-        if to_far>0:
-            # First objective at midrange or the first known structural obstacle;
-            # second at the opposite interior edge, not beyond resistance/support.
-            d2=min(d2,max(0,to_far-0.10*a))
-            d1=min(d1,max(0.50*d2,0.0))
-            v1=spot+side*d1;v2=spot+side*d2
-            b1="RANGE_INTERIOR_OBJECTIVE";b2="RANGE_FAR_EDGE"
-    return dict(spot_targets=[round(v1,2),round(v2,2)],distances=[d1,d2],target_basis=[b1,b2],
-                potential_oi_barrier=near_oi[0] if near_oi else None, local_range=swing,range_position=range_pos,
-                protected_level=anchor)
+def paired_oi(chain, prior, snapshot, rules):
+    current = record_rows(chain)
+    previous = record_rows(prior) if prior else {}
+    grouped = {}
+    for row in current.values():
+        if not timely_chain_row(row, chain, snapshot["open"], rules):
+            continue
+        oi = optional(row.get("oi"), minimum=0)
+        if oi is None:
+            continue
+        key = row["instrument_key"]
+        old = previous.get(key)
+        mid = midpoint(Option.read(row))
+        part = None
+        if mid is not None and comparable_rows(row, chain, old, prior, snapshot, rules):
+            part = row_participation(row, old, mid)
+        grouped.setdefault(row["strike"], {})[row["side"]] = dict(oi=oi, flow=part)
+    return {strike: pair for strike, pair in grouped.items() if all(leg in pair for leg in LEGS)}
 
 
-def defended_obstacle(bars,side,spot,a,m):
-    """Nearby independently defended opposing price zone, known before trigger.
-    No OI-only veto, no distant-level break requirement.
-    """
-    if len(bars)<12:return None
-    local=bars[-90:];piv=local_pivots(local,side,2)
-    tolerance=min(20,max(10,0.5*a));distance_max=max(0.65*m,0.40*a)
-    nearest_level=None
-    for j,v in reversed(piv):
-        d=side*(v-spot)
-        if not 0<d<=distance_max:continue
-        for i,old in reversed(piv):
-            if not i<=j-3 or abs(old-v)>tolerance:continue
-            between=local[i+1:j]
-            retreat=max((side*(old-(b.low if side==1 else b.high)) for b in between),default=0)
-            if retreat>=0.85*a:
-                if nearest_level is None or d<nearest_level[0]:nearest_level=(d,v,iso(local[j].start))
+def opening_levels(mapping, snapshot, expiry):
+    day = snapshot["open"].date().isoformat()
+    if not mapping or not isinstance(mapping.get("session"), str) or mapping["session"] >= day:
+        return [], []
+    try:
+        if mapping.get("source_at") and timestamp(mapping["source_at"]) > snapshot["open"]:
+            return [], []
+    except INPUT_ERRORS:
+        return [], []
+    prior = mapping.get("prior") or []
+    levels = [(level, -side, "PRIOR_SESSION") for value, side in zip(prior[2:4], (1, -1))
+              if (level := optional(value, minimum=.01)) is not None]
+    if not expiry or mapping.get("expiry") != expiry:
+        return levels, []
+    by_strike = {}
+    for row in [*mapping.get("levels", []), *mapping.get("nearby_levels", [])]:
+        level = optional(row.get("price"), minimum=.01)
+        oi = optional(row.get("closing_oi"), minimum=0)
+        leg = row.get("side")
+        if level is None or not oi or leg not in LEGS:
+            continue
+        values = by_strike.setdefault(level, {})
+        values[leg] = oi
+        opposite = optional(row.get("opposite_closing_oi"), minimum=0)
+        if opposite is not None:
+            values.setdefault("PE" if leg == "CE" else "CE", opposite)
+    return levels, list(by_strike.items())
+
+
+def new_oi_level(level, opened=None):
+    return dict(level=level, opened=opened, interest=None, last_observed=None, interaction="UNTESTED",
+                accepted=0, tests=0, last_test=None)
+
+
+def preferred_role(values):
+    calls, puts = values.get("CE"), values.get("PE")
+    if calls is None or puts is None:
+        return 1 if puts is not None else -1 if calls is not None else 0
+    if abs(calls - puts) <= 0.12 * max(calls, puts):
+        return 0
+    return 1 if puts > calls else -1
+
+
+def observe_oi(book, pairs, at, spot):
+    """Retain nearby concentrations and the strongest deeper walls on both sides."""
+    if not pairs:
+        return
+    selected = set()
+    for leg in LEGS:
+        strikes = sorted(pairs, key=lambda strike: pairs[strike][leg]["oi"], reverse=True)
+        selected.update(sorted(strikes, key=lambda strike: abs(strike - spot))[:5])
+        for side in (1, -1):
+            candidates = [strike for strike in strikes if side * (strike - spot) >= 0]
+            selected.update(candidates[:3])
+    for strike, pair in pairs.items():
+        key = str(float(strike))
+        if strike not in selected and key not in book:
+            continue
+        item = book.setdefault(key, new_oi_level(strike))
+        item.update(interest=pair, last_observed=iso(at), concentration=strike in selected)
+    movable = sorted((k for k, v in book.items() if v["opened"] is None),
+                     key=lambda k: (not book[k].get("concentration"), abs(book[k]["level"] - spot)))
+    for key in movable[24:]:
+        del book[key]
+
+
+def track_oi_level(item, bars, scale):
+    last, prior = bars[-1], bars[-2]
+    level = item["level"]
+    error = level_zone(scale)
+    at = last.start + MINUTE
+    if last.low <= level + error and last.high >= level - error:
+        last_test = item["last_test"]
+        if last_test is None or at - timestamp(last_test) >= 3 * MINUTE:
+            item["tests"] += 1
+        item["last_test"] = iso(at)
+    closes = (prior.close - level, last.close - level)
+    beyond = 1 if min(closes) > 0.3 * error else -1 if max(closes) < -0.3 * error else 0
+    accepted = item["accepted"]
+    if beyond and accepted != beyond:
+        # Two closes, a fresh transition through the zone, and no distant inferred cross.
+        before = bars[-3].close if len(bars) >= 3 else prior.open
+        crossed = beyond * (before - level) <= .30 * error and abs(prior.close - level) <= 2 * error
+        if crossed:
+            item["accepted"] = beyond
+            item["interaction"] = "RECLAIMED" if accepted else "ACCEPTED"
+    elif last.low <= level + error and last.high >= level - error:
+        side = 1 if closes[1] > 0 else -1
+        if side * (last.close - prior.close) > 0.35 * scale and abs(closes[1]) >= 0.35 * error:
+            item["interaction"] = "RETEST_HELD" if accepted == side else "DEFENDED"
+        elif item["interaction"] not in ("DEFENDED", "RETEST_HELD"):
+            item["interaction"] = "TESTING"
+    elif item["interaction"] == "TESTING" and abs(closes[1]) > 2 * error:
+        item["interaction"] = "INACTIVE"
+
+
+def structural_levels(bars, warmup, opens, opening):
+    levels = list(opening)
+    for width in (3, 10):
+        series = aggregate(bars[-90:], opens, width)
+        reference = warmup.get(width, [])
+        for side in (1, -1):
+            role = -side
+            if reference:
+                value = side * max(directional_extent(b, side) for b in reference)
+                levels.append((value, role, f"PRIOR_{width}M"))
+            for _, value in local_pivots(series[-18:], side):
+                levels.append((value, role, f"SWING_{width}M"))
+            if len(series) >= 3:
+                earlier = series[-9:-2]
+                value = side * max(directional_extent(b, side) for b in earlier)
+                levels.append((value, role, f"RANGE_{width}M"))
+    return levels
+
+
+def market_structure(bars, opens, scale, previous):
+    protected, boundary = previous.get("side", 0), previous.get("boundary")
+    recent = bars[-25:]
+    grouped = aggregate(bars[-60:], opens, 3)
+    lows = local_pivots(grouped, -1)
+    highs = local_pivots(grouped, 1)
+    shift = median(b.close for b in recent[-5:]) - median(b.close for b in recent[:5])
+    displacement = recent[-1].close - recent[0].open
+    travel = sum(abs(b.close - a.close) for a, b in pairwise(recent))
+    efficiency = abs(displacement) / max(travel, scale)
+    proposed = 0
+    if len(recent) >= 7:
+        for side, favorable, adverse in ((1, highs, lows), (-1, lows, highs)):
+            swing_ladder = (len(favorable) >= 2 and len(adverse) >= 2
+                            and all(side * (series[-1][1] - series[-2][1]) >= .15 * scale
+                                    for series in (favorable, adverse)))
+            initial = recent[:-2]
+            edge = max(directional_extent(b, side) for b in initial)
+            accepted = min(side * b.close for b in recent[-2:]) > edge - .12 * scale
+            if side * shift >= .65 * scale and (swing_ladder or (accepted and efficiency >= .35)):
+                proposed = side
                 break
-    return nearest_level
+    if protected and proposed == -protected:
+        reference = boundary
+        if reference is None:
+            established = lows if protected == 1 else highs
+            reference = established[-2][1] if len(established) >= 2 else None
+        if reference is None or not all(protected * (b.close - reference) < -.2 * scale for b in grouped[-2:]):
+            proposed = 0
+    if proposed and proposed != protected:
+        protected, boundary = proposed, None
+    if protected:
+        swings = lows if protected == 1 else highs
+        if swings:
+            next_boundary = swings[-1][1]
+            if boundary is None or protected * (next_boundary - boundary) > 0:
+                if protected * (recent[-1].close - next_boundary) > .65 * scale:
+                    boundary = next_boundary
+    regime = "SIDEWAYS"
+    if proposed or (protected and protected * shift > .45 * scale and efficiency >= .26):
+        regime = "BULLISH" if protected == 1 else "BEARISH"
+    box = grouped[-4:]
+    overlap = min((bar.high for bar in box), default=0) - max((bar.low for bar in box), default=0)
+    boxed = len(box) == 4 and overlap >= .22 * scale and abs(shift) < .90 * scale
+    return dict(side=protected, boundary=boundary, regime=regime, efficiency=efficiency, boxed=boxed)
 
 
-def discover_price(bars, prior, slot, spot=None, previous=0):
-    """Evaluate all recent causal 1-minute reaction completions, one common path.
-    The fresh quote may confirm or invalidate a completed pattern, never create a fictitious candle.
-    """
-    if len(bars)<3:
-        return dict(regime="UNAVAILABLE",protected=previous,opportunities=[],gap="INSUFFICIENT_CLOSED_BARS")
-    # Don't silently interpolate missing minutes. Allow reconstructing after a short missing prefix,
-    # but require the entire contiguous recent window used by the detector.
-    last=bars[-1]
-    if last.start+MINUTE!=slot:
-        return dict(regime="UNAVAILABLE",protected=previous,opportunities=[],gap="MISSING_CLOSED_MINUTES")
-    # Rebuild only from contiguous post-gap observations. A missing early bar must not poison all day.
-    cuts=[i for i,(a,b) in enumerate(pairwise(bars),1) if b.start-a.start!=MINUTE]
-    history_gap=None
-    if cuts:
-        history_gap=iso(bars[cuts[-1]].start);bars=bars[cuts[-1]:]
-        if len(bars)<6:
-            return dict(regime="UNAVAILABLE",protected=previous,opportunities=[],gap="RECOVERING_CLOSED_MINUTES")
-    a,m,a10=scales(bars,prior)
-    ctx=broad_context(bars,a,previous)
-    spot=last.close if spot is None else spot
-    out=[];blocked=[]
-    n=len(bars)
-    zone=min(20.0,max(10.0,0.55*a))
-    retreat_min=max(0.22*a,0.45*m)
-    # Build evidence as of each completed minute; age from its completion, never bar open.
-    for side in (1,-1):
-        anti=-side
-        obstacle=defended_obstacle(bars,side,spot,a,m)
-        def extreme(b): return b.low if side==1 else b.high
-        def directional(b): return side*(b.close-b.open)
-        def emit(pattern,j,anchor,trigger,strength,known,**why):
-            if not 0<=j<n or known>slot or slot-known>6*MINUTE:return
-            push=side*(spot-anchor)
-            if push < -0.15*m or push>1.55*a:return
-            # Extension filter relative to genuine price trigger, independent of broad trend.
-            if side*(spot-trigger)>0.8*a or side*(spot-trigger)<-0.33*a:return
-            if side*(spot-last.close)<-0.4*a:return
-            # Causal follow-through relative to recent CLOSED prices. One wick in a noisy zone
-            # is discovery, not actionable local direction. A fresh quote can confirm rather than
-            # forcing a distant structural break; it must already be moving away from the test.
-            recent=bars[max(0,n-4):n-1]
-            pressure=side*(spot-median([b.close for b in recent])) if recent else 0.0
-            if pressure<0.10*m:return
-            strength+=min(pressure/a,0.6)*0.15
-            # Ensure the most recent evidence has not reversed; distinguish a defended edge from an
-            # ordinary midrange pause and penalize stale prior support when price has reached the other edge.
-            edge_window=bars[max(0,j-24):j+1]
-            near=side*min(-directional_extent(b,-side) for b in edge_window)
-            far=side*max(directional_extent(b,side) for b in edge_window)
-            width=side*(far-near)
-            location=side*(anchor-near)
-            # In a range or countertrend setup, demand an actual local boundary, not a retest in its center.
-            counter=ctx["protected"]!=side or ctx["regime"]=="SIDEWAYS"
-            if counter and pattern not in ("OPENING_EXPANSION","RANGE_BREAKOUT"):
-                if location>max(0.40*a,0.28*width):return
-                if side*(spot-near)>0.76*width and width>0:return
-            # A contact on the latest few bars is better evidence than a stale reaction at the other edge.
-            age=(slot-known)/MINUTE
-            strength-=0.06*age
-            # No direction merely from a broad trend: recent reaction must have persisted.
-            if side*(spot-extreme(bars[j]))<retreat_min and pattern not in ("RANGE_BREAKOUT","OPENING_EXPANSION"):return
-            ep=fingerprint(iso(bars[0].start),side,pattern,iso(bars[j].start))[:20]
-            geom=price_geometry(bars,prior,side,spot,anchor,a,a10,pattern,regime=ctx["regime"])
-            # If an independently defended obstacle is closer than one local noise excursion,
-            # wait for acceptance through it rather than enter at a support/resistance wall.
-            if obstacle is not None:
-                blocked.append(dict(side=side,pattern=pattern,test_at=iso(bars[j].start),
-                                    reason="DEFENDED_OPPOSING_LEVEL_NEARBY",distance=obstacle[0],level=obstacle[1]));return
-            if geom["distances"][0]<0.28*a or geom["distances"][1]<0.7*a:
-                blocked.append(dict(side=side,pattern=pattern,test_at=iso(bars[j].start),reason="INSUFFICIENT_STRUCTURAL_ROOM"));return
-            out.append(dict(id=ep,episode=ep,side=side,pattern=pattern,anchor=anchor,
-                trigger_level=trigger,trigger_at=iso(known),test_at=iso(bars[j].start),
-                score=round(strength,5),a=a,m=m,a10=a10,geometry=geom,why=why,
-                local_context="CONTINUATION" if ctx["protected"]==side else
-                "REVERSAL" if ctx["protected"]==-side else "RANGE_TRANSITION"))
-        piv=local_pivots(bars,anti)
-        # Current testing extreme can be the most recent closed bar, and tests must be separated.
-        for j in range(max(1,n-6),n):
-            b=bars[j]; edge=extreme(b); follow=bars[j+1:]
-            if side*(spot-edge)<retreat_min or any(side*(extreme(x)-edge)<-0.15*m for x in follow):continue
-            # Actual closed rejection, then a close or fresh quote confirming retreat. No requirement for identical ticks.
-            off=side*(b.close-edge)
-            if off<0.22*m and not any(side*(x.close-edge)>=retreat_min for x in follow):continue
-            trigger=next((x.close for x in [b,*follow] if side*(x.close-edge)>=retreat_min),None)
-            if trigger is None:continue
-            tb=next(x for x in [b,*follow] if x.close==trigger)
-            known=tb.start+MINUTE
-            pri=[(i,v) for i,v in piv if max(1,j-90)<=i<=j-3 and abs(v-edge)<=zone]
-            if pri:
-                # The first qualified test is a real pivot known before the later contact.
-                # Select the strongest separated defended level, not an arbitrary adjacent micro-pivot.
-                def independent(x):
-                    i,v=x;mid=bars[i+1:j]
-                    runup=max((side*((z.high if side==1 else z.low)-v) for z in mid),default=0.0)
-                    return runup-abs(v-edge)
-                i,v=max(pri,key=independent)
-                between=bars[i+1:j]
-                excursion=max((side*((x.high if side==1 else x.low)-v) for x in between),default=0)
-                # The prior test must have been defended, not simply one tick at a rolling extreme.
-                if excursion>=0.75*a and side*(spot-v)>=-0.2*m:
-                    strength=1.0+min(side*(spot-edge)/a,0.8)*0.45+min(excursion/a,2)*0.12
-                    # A defended retest against a broad movement is assessed independently.
-                    role="DOUBLE_REVERSAL" if ctx["protected"]!=side else "DEFENDED_CONTINUATION"
-                    cluster=bars[max(0,j-3):j]
-                    reference=median([x.close for x in cluster])
-                    # Confirm reversal pressure independently; a weaker double test must not veto a separate continuation.
-                    if role!="DOUBLE_REVERSAL" or side*(spot-reference)>=0.15*m:
-                        emit(role,j,(v+edge)/2,trigger,strength,known,prior_test=iso(bars[i].start),
-                             prior_level=v,independent_excursion=excursion,zone_tolerance=zone)
-            # Higher-low / lower-high resumption can occur without double identical tests.
-            pre=bars[max(0,j-18):j]
-            if len(pre)>=6:
-                impulse=side*(pre[-1].close-pre[0].open)
-                preceding=side*max(directional_extent(x,side) for x in pre)
-                correction=side*(preceding-edge)
-                lower=[v for i,v in piv if max(0,j-20)<=i<j-1]
-                defended=bool(lower and side*(edge-lower[-1])>=-0.15*m)
-                recover=side*(spot-edge)
-                push=side*(spot-b.close)
-                if impulse>=0.85*a and 0.4*a<=correction<=min(2.1*a,1.05*impulse) and defended and (follow or push>=0.25*m):
-                    emit("PULLBACK_CONTINUATION",j,edge,trigger,0.88+min(impulse/a,2)*0.15+min(recover/a,1)*0.18,
-                         known,impulse=impulse,pullback=correction,defended_swing=lower[-1])
-        # Opening expansion, compressed-range release, and failed-break reversal, all causal.
-        for j in range(max(3,n-5),n):
-            b=bars[j]; pre=bars[:j] if j<9 else bars[max(0,j-18):j]
-            if len(pre)<3:continue
-            rim=side*max(directional_extent(x,side) for x in pre)
-            opposite=side*min(-directional_extent(x,-side) for x in pre)
-            width=side*(rim-opposite)
-            travel=sum(abs(y.close-x.close) for x,y in pairwise(pre))
-            eff=abs(pre[-1].close-pre[0].open)/max(travel,0.01)
-            advance=side*(b.close-rim)
-            continued=side*(spot-rim)
-            if advance>=0.14*m and continued>=0 and side*(b.close-b.open)>=0.35*m and continued<=1.0*a:
-                opening=j<9
-                compressed=width<=2.6*a and eff<=0.5
-                if opening or compressed:
-                    anchor=opposite if width<=1.4*a else rim-side*0.4*a
-                    emit("OPENING_EXPANSION" if opening else "RANGE_BREAKOUT",j,anchor,b.close,
-                         0.93+min(advance/a,0.6)*0.35,b.start+MINUTE,width=width,efficiency=eff)
-            # Failed breakout: closed excursion outside a known zone and close back inside.
-            boundary=side*min(-directional_extent(x,-side) for x in pre)
-            edge=extreme(b)
-            if side*(boundary-edge)>=0.15*m and side*(b.close-boundary)>=0.15*m and side*(spot-boundary)>=0.25*m:
-                if len(pre)>=6 and width<=3.5*a:
-                    emit("FAILED_BREAKOUT",j,edge,b.close,1.02+min(side*(spot-edge)/a,1)*0.28,
-                         b.start+MINUTE,prior_boundary=boundary,false_break=side*(boundary-edge))
-    # Keep strongest per side per setup, deterministic; do not select an arbitrary side when ambiguous.
-    out.sort(key=lambda x:(x["score"],x["trigger_at"],x["id"]),reverse=True)
-    seen=set(); unique=[]
-    for x in out:
-        tag=(x["side"],x["test_at"])
-        if tag not in seen:unique.append(x);seen.add(tag)
-    local=unique[0]["side"] if unique else 0
-    if unique and any(x["side"]!=local and unique[0]["score"]-x["score"]<0.12 for x in unique):
-        local=0
-    return {**ctx,"local_direction":local,"opportunities":unique[:10],"blocked_setups":blocked[:12],"gap":None,
-            "metrics":{"a":a,"m":m,"a10":a10,"zone":zone},"spot":spot,"history_gap":history_gap}
+def reaction_at(bars, side, level, width, a, m):
+    last = bars[-1]
+    close = side * last.close
+    for i in range(len(bars) - 2, max(-1, len(bars) - 6), -1):
+        test = bars[i]
+        extreme = -directional_extent(test, -side)
+        offset = extreme - side * level
+        if not -width - .4 * a <= offset <= width * .55:
+            continue
+        if any(side * b.close < side * level - width for b in bars[i+1:]):
+            continue
+        advance = close - extreme
+        crossed = close > directional_extent(bars[-2], side) + .08 * m
+        followed = (len(bars) >= 3 and close > side * bars[-2].close > side * bars[-3].close
+                    and close - side * bars[-3].close >= .45 * a)
+        if (crossed or followed) and max(.43 * a, .8 * m) <= advance <= 1.55 * a:
+            return i, advance, offset
+    return None
+
+
+def minute_setups(bars, levels, structure, a, m, a10):
+    if len(bars) < 3:
+        return []
+    last = bars[-1]
+    width = level_zone(a)
+    recent = bars[-24:-2]
+    setups = []
+    for side in (1, -1):
+        protected = structure["side"]
+        goal = side * last.close
+        edge = max((directional_extent(b, side) for b in recent), default=goal)
+        directional_pause = protected == side and structure["regime"] != "SIDEWAYS"
+        # Explicit structural breaks and opening expansion use the same completed-candle test.
+        barriers = [(side * level, source) for level, role, source in levels if role in (0, -side)]
+        if recent:
+            barriers.append((edge, "INTRADAY_RANGE"))
+        else:
+            barriers.append((directional_extent(bars[0], side), "OPENING_RANGE"))
+        for boundary, source in barriers:
+            prior = side * bars[-2].close
+            if not .12 * m <= goal - boundary <= .90 * a:
+                continue
+            prior2 = side * bars[-3].close
+            accepted = prior > boundary and prior2 <= boundary + .10 * m and goal >= prior - .20 * m
+            decisive = (prior <= boundary and goal - prior >= .55 * a
+                        and goal - side * last.open >= .35 * a
+                        and directional_extent(last, side) - goal < .35 * a)
+            if not (accepted or decisive) or min(prior, prior2) < boundary - 1.25 * a:
+                continue
+            near_edge = boundary >= edge - (1.10 if directional_pause else .48) * a
+            if not near_edge or (protected == -side and not accepted and goal < edge + .25 * a):
+                continue
+            if structure.get("boxed") and (not accepted or goal <= edge + .08 * m):
+                continue
+            if not accepted and not directional_pause and goal < edge + .10 * m and len(bars) >= 5:
+                continue
+            pattern = "OPENING_EXPANSION" if len(bars) < 5 else "RANGE_BREAKOUT"
+            anchor = side * min(boundary, -directional_extent(last, -side), -directional_extent(bars[-2], -side))
+            score = 1.20 + .23 * accepted + .15 * directional_pause + .08 * (boundary >= edge)
+            setups.append((side, pattern, anchor, side * boundary, bars[-2], score, source))
+        for level, role, source in levels:
+            if role not in (0, side):
+                continue
+            reaction = reaction_at(bars, side, level, width, a, m)
+            if reaction is None:
+                continue
+            i, advance, offset = reaction
+            test = bars[i]
+            local_edge = min(-directional_extent(b, -side) for b in bars[-min(24, len(bars)):])
+            at_edge = side * level <= local_edge + .65 * a
+            start = max(0, i-24)
+            repeated = any(
+                abs(-directional_extent(bars[j], -side) - side * level) <= .60 * width
+                and max(side * (bar.close - level) for bar in bars[j+1:i]) >= .65 * a
+                for j in range(start, max(start, i-2))
+            )
+            sweep = offset < -.16 * m and side * test.close > side * level
+            against = protected == -side
+            if against and not (at_edge and (repeated or sweep) and (repeated or advance >= .75 * a)):
+                continue
+            if protected == 0 and not (at_edge and (repeated or sweep or advance >= .8 * a)):
+                continue
+            if protected == side and not (at_edge or repeated or source.startswith("SWING_")):
+                continue
+            if protected == side and structure["regime"] == "SIDEWAYS" and not at_edge and not repeated:
+                continue
+            if structure.get("boxed") and not (at_edge and repeated):
+                continue
+            pattern = ("FAILED_BREAKOUT" if sweep and repeated else "LOCAL_REVERSAL" if against
+                       else "CONTINUATION" if protected == side else "RANGE_EDGE")
+            score = (.80 + .25 * repeated + .14 * at_edge + .16 * sweep
+                     + .12 * (protected == side) + .08 * min(advance / a, 1.0)
+                     + .08 * source.startswith("OI"))
+            anchor = side * min(side * level, -directional_extent(test, -side))
+            setups.append((side, pattern, anchor, bars[-2].close, test, score, source))
+    selected = {}
+    for side, pattern, anchor, trigger, test, score, source in setups:
+        episode = f"{side}:{iso(test.start)}"
+        row = dict(id=fingerprint(episode, pattern, iso(last.start))[:20], episode=episode, side=side,
+                   pattern=pattern, anchor=anchor, trigger_level=trigger, test_at=iso(test.start + MINUTE),
+                   trigger_at=iso(last.start + MINUTE), score=score, source=source, a=a, a10=a10)
+        if episode not in selected or score > selected[episode]["score"]:
+            selected[episode] = row
+    return list(selected.values())
+
+
+def oi_structure(book):
+    result = []
+    for item in book.values():
+        current = {leg: value["oi"] for leg, value in (item["interest"] or {}).items()}
+        opening = item["opened"] or {}
+        if current and not item.get("concentration") and not opening and item["interaction"] == "INACTIVE":
+            continue
+        role = item["accepted"] or preferred_role(current or opening)
+        if current or opening:
+            result.append((item["level"], role, "OI_INTRADAY" if current else "OI_PREOPEN"))
+    return result
+
+
+def protected_oi_migration(structure, book, bars, scale):
+    """A move through successive OI zones can confirm an existing price break."""
+    for side in (1, -1):
+        accepted = [item["level"] for item in book.values() if item["accepted"] == side
+                    and item["interaction"] in ("ACCEPTED", "RECLAIMED", "RETEST_HELD")
+                    and item["last_test"]
+                    and bars[-1].start + MINUTE - timestamp(item["last_test"]) <= 12 * MINUTE]
+        if len(accepted) < 2:
+            continue
+        boundary = max(accepted, key=lambda level: side * level)
+        if not all(side * (bar.close - boundary) > .18 * scale for bar in bars[-2:]):
+            continue
+        previous = structure.get("boundary")
+        if structure["side"] != side:
+            if structure["side"] and (previous is None or not all(
+                    side * (bar.close - previous) > .25 * scale for bar in bars[-3:])):
+                continue
+            structure.update(side=side, boundary=boundary)
+        elif previous is None or side * (boundary - previous) > 0:
+            structure["boundary"] = boundary
+
+
+def select_price(price, spot):
+    """Invalidate or retain already observed triggers at a newer quote."""
+    opportunities = [row for row in price["triggers"]
+                     if -.14 * row["a"] <= row["side"] * (spot - row["trigger_level"]) <= 1.15 * row["a"]
+                     and row["side"] * (spot - row["anchor"]) >= .14 * row["a"]]
+    opportunities.sort(key=lambda row: (row["score"], row["trigger_at"]), reverse=True)
+    local = opportunities[0]["side"] if opportunities else 0
+    if opportunities and any(row["side"] != local and opportunities[0]["score"] - row["score"] < .12
+                             for row in opportunities):
+        local = 0
+    return {**price, "spot": spot, "opportunities": opportunities[:6], "local_direction": local}
+
+
+def discover_structure(snapshot, memory, book, opening):
+    bars, prior, opens, slot = (snapshot[key] for key in ("bars", "warmup", "open", "scan"))
+    cursor = timestamp(memory["cursor"]) if memory.get("cursor") else None
+    structure = memory.get("structure", {})
+    triggers = []
+    levels = opening + oi_structure(book)
+    expected = cursor
+    walked = 0
+    for i in range(max(0, len(bars) - 96) if cursor is None else 0, len(bars)):
+        known = bars[i].start + MINUTE
+        if cursor is not None and known <= cursor:
+            continue
+        if expected is not None and known != expected + MINUTE:
+            triggers.clear()
+        expected = known
+        tail = bars[max(0, i-89):i+1]
+        start = gaps_at(tail)
+        tail = tail[start:]
+        walked += 1
+        if len(tail) < 3:
+            continue
+        a, m, a10 = scales(tail, prior, opens)
+        for item in book.values():
+            track_oi_level(item, tail, a)
+        structure = market_structure(tail, opens, a, structure)
+        protected_oi_migration(structure, book, tail, a)
+        levels = structural_levels(tail, prior, opens, opening) + oi_structure(book)
+        if known > slot - INTERVAL:
+            triggers.extend(minute_setups(tail, levels, structure, a, m, a10))
+    if expected:
+        memory.update(cursor=iso(expected), structure=structure)
+    latest = bars[-1].close if bars else None
+    gap = snapshot.get("price_issue")
+    if not bars or bars[-1].start + MINUTE != slot:
+        gap = gap or "MISSING_LATEST_CLOSED_MINUTE"
+    elif len(bars[-4:]) - gaps_at(bars[-4:]) < 3:
+        gap = gap or "INSUFFICIENT_CONTIGUOUS_CANDLES"
+    return dict(regime=structure.get("regime", "UNAVAILABLE"), protected=structure.get("side", 0),
+                protected_level=structure.get("boundary"), efficiency=structure.get("efficiency"), boxed=structure.get("boxed"),
+                levels=levels, triggers=triggers, processed_minutes=walked,
+                gap=gap, last_close=latest)
+
+
+def gaps_at(bars):
+    for i in range(len(bars) - 1, 0, -1):
+        if bars[i].start - bars[i-1].start != MINUTE:
+            return i
+    return 0
+
+
+def price_geometry(bars, levels, setup, spot):
+    side, a, a10 = setup["side"], setup["a"], setup["a10"]
+    recent = bars[-24:]
+    swing = max(b.high for b in recent) - min(b.low for b in recent)
+    range_edge = side * max(directional_extent(b, side) for b in recent)
+    mapped = sorted((side * (level - spot), source) for level, role, source in levels
+                    if role in (-side, 0) and side * (level - spot) > .15 * a)
+    meaningful = [(d, source) for d, source in mapped
+                  if not source.startswith("RANGE_") or d >= .55 * a]
+    local_objective = max(.75 * a, min(1.25 * a, .42 * swing))
+    if meaningful and meaningful[0][0] <= local_objective * 1.35:
+        d1, source1 = meaningful[0]
+    else:
+        d1, source1 = local_objective, "MEASURED_FIRST_OBJECTIVE"
+    continuation = setup["pattern"] in ("CONTINUATION", "OPENING_EXPANSION", "RANGE_BREAKOUT")
+    plausible = min(3.2 * a, max(1.7 * a, .75 * a10, .60 * swing))
+    farther = [(d, source) for d, source in meaningful if d1 + .50 * a <= d <= plausible]
+    d2, source2 = farther[0] if farther else (max(d1 + .55 * a, plausible), "MEASURED_SECOND_OBJECTIVE")
+    if setup["pattern"] == "RANGE_EDGE":
+        end = side * (range_edge - spot)
+        if end < d2:
+            d2, source2 = end - .12 * a, "RANGE_OPPOSITE_EDGE"
+            d1 = min(d1, .60 * d2)
+    return dict(spot_targets=[round(spot + side * d, 2) for d in (d1, d2)],
+                distances=[d1, d2], target_basis=[source1, source2], continuation=continuation,
+                structural_risk=side * (spot - setup["anchor"]))
 
 
 def valid_chain(raw, snapshot, rules):
-    if not raw or raw.get("source")!=snapshot.get("source"):
-        return None,"MISSING_CURRENT_CHAIN"
+    if not raw or raw.get("source") != snapshot.get("source"):
+        return None, "MISSING_CURRENT_CHAIN"
+    if snapshot.get("listed_expiry") and raw.get("expiry") != snapshot["listed_expiry"]:
+        return None, "CURRENT_EXPIRY_MISMATCH"
     try:
         chain=Chain.read(raw); event=capture_time(raw)
         if raw.get("cached") or raw.get("request_ok") is False or chain.expiry<snapshot["open"].date().isoformat():
@@ -1407,162 +1589,210 @@ def timely_chain_row(row,record,opens,rules):
     except INPUT_ERRORS:return False
 
 
+def comparable_rows(new, current, old, previous, snapshot, rules):
+    opens = snapshot["open"]
+    if not timely_chain_row(new, current, opens, rules) or not timely_chain_row(old, previous, opens, rules):
+        return False
+    if any(new.get(field) != old.get(field) for field in ("instrument_key", "strike", "side", "lot_size")):
+        return False
+    if new.get("market_at") is None or old.get("market_at") is None:
+        return True
+    elapsed = (timestamp(new["market_at"]) - timestamp(old["market_at"])).total_seconds()
+    return rules.oi_min_seconds <= elapsed <= rules.oi_max_seconds
+
+
 def row_participation(new, old, refreshed_mid):
-    if not old:return None
-    oi=optional(new.get("oi"),minimum=0);oi0=optional(old.get("oi"),minimum=0)
-    b0=optional(old.get("bid"),minimum=.01);a0=optional(old.get("ask"),minimum=.01)
-    if oi is None or not oi0 or not b0 or not a0 or a0<b0:return None
-    mid0=(a0+b0)/2; change=refreshed_mid-mid0; d=100*(oi-oi0)/oi0
-    label=("LONG_BUILDUP" if d>0 and change>0 else "COVERING" if d<0 and change>0 else
-           "WRITING" if d>0 and change<0 else "LIQUIDATION" if d<0 and change<0 else "UNCHANGED")
-    return dict(oi_change_pct=d,mid_change=change,previous_mid=mid0,classification=label)
+    if not old:
+        return None
+    current = optional(new.get("oi"), minimum=0)
+    previous = optional(old.get("oi"), minimum=0)
+    bid = optional(old.get("bid"), minimum=.01)
+    ask = optional(old.get("ask"), minimum=.01)
+    if current is None or previous is None or bid is None or ask is None or ask < bid:
+        return None
+    mid = (bid + ask) / 2
+    change = refreshed_mid - mid
+    oi = current - previous
+    labels = {(True, True): "LONG_BUILDUP", (False, True): "COVERING",
+              (True, False): "WRITING", (False, False): "LONG_UNWINDING"}
+    return dict(oi_change=oi, oi_change_pct=100 * oi / previous if previous else None,
+                mid_change=change, previous_mid=mid,
+                classification=labels[oi > 0, change > 0] if oi and change else "WEAK_OR_UNCHANGED")
 
 
-def evaluate_entries(snapshot,state,config,price,model=None):
-    r=config.rules; slot=snapshot["scan"];at=snapshot["now"]
-    base=dict(candidates=[],slot=iso(slot),price_direction=price.get("regime"),
-              local_direction=price.get("local_direction",0),opportunities=price.get("opportunities",[]),
-              blocked_setups=price.get("blocked_setups",[]))
-    if price.get("gap"):return {**base,"decision":price["gap"]}
-    if not slot<=at<min(slot+INTERVAL,snapshot["entry_end"]):return {**base,"decision":"STALE_DISPATCH_OR_ENTRY_CUTOFF"}
-    if not price["opportunities"]:return {**base,"decision":"PRICE_SETUP_BLOCKED" if price.get("blocked_setups") else "NO_LOCAL_TRIGGER"}
-    if not price.get("local_direction"):return {**base,"decision":"COMPETING_LOCAL_DIRECTIONS"}
-    spot=fresh_read(snapshot.get("spot"),"last_price",slot,at,r)
-    if not spot:return {**base,"decision":"STALE_SPOT"}
-    raw=snapshot.get("chain");chain,why=valid_chain(raw,snapshot,r)
-    if why:return {**base,"decision":why}
-    prior=previous_chain(raw,state.get("captures",[]),snapshot,r)
-    if prior is None:return {**base,"decision":"MISSING_PREVIOUS_COMPARABLE_CHAIN"}
-    rows=record_rows(raw); old=record_rows(prior)
-    refresh=snapshot.get("refresh") or {}
+def premium_projection(bid, delta, gamma, theta, tick, distance, minutes):
+    projected = bid + abs(delta) * distance + .5 * gamma * distance**2 + min(0, theta or 0) * minutes
+    return round(math.floor((projected + 1e-9) / tick) * tick, 4)
+
+
+def qualify_strike(snapshot, rules, setup, geometry, option, raw, meta, prior, previous, quotes, spot, rt):
+    def rejected(reason, **details):
+        return dict(reason=reason, **details)
+
+    if option is None or setup["side"] * (spot.price - option.strike) <= 0:
+        return rejected("MISSING_ITM_CONTRACT")
+    key, side = option.key, setup["side"]
+    if previous and any(previous.get(field) != meta.get(field) for field in ("strike", "side", "lot_size")):
+        return rejected("CONTRACT_IDENTITY_CHANGED")
+    slot = snapshot["scan"]
+    quote = quotes.get(key) or {}
+    bid, ask = (fresh_read(quote, field, slot, rt, rules) for field in ("bid", "ask"))
+    if not bid or not ask or not STOP_POINTS < ask.price or ask.price < bid.price:
+        return rejected("MISSING_OR_INVALID_EXECUTABLE_QUOTE")
+    spread = ask.price - bid.price
+    if spread > min(rules.spread_max, rules.spread_fraction * ask.price):
+        return rejected("WIDE_SPREAD")
+    sizes = [optional(quote[field], minimum=0) for field in ("bid_size", "ask_size") if field in quote]
+    if option.volume is None or option.volume < option.lot or any(size is None or size < option.lot for size in sizes):
+        return rejected("INSUFFICIENT_LIQUIDITY")
+    if not comparable_rows(meta, raw, previous, prior, snapshot, rules):
+        return rejected("STALE_OR_UNVERIFIABLE_CONTRACT_OI")
+    participation = row_participation(meta, previous, (bid.price + ask.price) / 2)
+    if participation is None:
+        return rejected("MISSING_COMPARABLE_CONTRACT_OI")
+    previous_spot = optional(prior.get("spot_value"), minimum=.01)
+    move = side * (spot.price - previous_spot) if previous_spot is not None else None
+    response = participation["mid_change"]
+    if move is not None and move >= .35 * setup["a"] and response < -max(spread, .20 * move):
+        return rejected("CONTRADICTORY_PREMIUM_RESPONSE", participation=participation)
+    greek_at = meta.get("greeks_at") or meta.get("greeks_received_at") or raw["received_at"]
     try:
-        rt=timestamp(refresh["received_at"]);quotes=refresh["quotes"]
-    except INPUT_ERRORS:return {**base,"decision":"REFRESH_UNAVAILABLE"}
-    if not at<=rt<min(slot+INTERVAL,snapshot["entry_end"]):return {**base,"decision":"REFRESH_OUTSIDE_SLOT"}
-    latest=fresh_read(quotes.get(INDEX),"last_price",slot,rt,r)
-    if not latest or latest.at<spot.at or abs((latest.at-capture_time(raw)).total_seconds())>r.fresh:
-        return {**base,"decision":"REFRESH_SPOT_STALE"}
-    grid=sorted(set(snapshot.get("listed_grid") or chain.grid))
-    # Recompute the full causal decision at the refreshed spot. An ATM change is not a blanket veto.
-    checked=discover_price(snapshot["bars"],snapshot["warmup"],slot,latest.price,price.get("protected",0))
-    options=checked.get("opportunities",[])
-    if not options:return {**base,"decision":"REFRESH_PRICE_INVALIDATED"}
-    if checked.get("local_direction")!=price.get("local_direction"):
-        return {**base,"decision":"REFRESH_DIRECTION_CHANGED_OR_AMBIGUOUS"}
-    side=checked["local_direction"];leg="CE" if side==1 else "PE"
-    current_levels=[]
-    wing=window_for(grid,latest.price)
-    other="PE" if side==1 else "CE"
-    # Potential OI barriers ranked among nearby strikes; no demand for every leg before evaluating.
-    for k in wing:
-        op=chain.legs.get((k,leg))
-        if op and op.oi is not None:current_levels.append((op.oi,k))
-    levels=[k for _,k in sorted(current_levels,reverse=True)[:2]]
-    base.update(oi_route=raw.get("oi_basis","OPTION_CHAIN"),oi_time_basis=raw.get("time_basis","legacy_receipt"),
-                previous_oi_at=iso(capture_time(prior)),current_oi_at=iso(capture_time(raw)),
-                current_atm=nearest(grid,latest.price) if grid else None,refreshed_opportunities=options,
-                oi_barriers=levels)
-    ranked=[]
-    for setup in options:
-        if setup["side"]!=side:continue
-        if setup["episode"] in state.get("retired_episodes",[]) or (
-            state.get("last_exit_at") and setup["test_at"]<=state["last_exit_at"]):
-            base["candidates"].append(dict(setup_id=setup["id"],reason="FRESH_INDEPENDENT_SETUP_REQUIRED"));continue
-        last_closed=state.get("last_closed_setup") or {}
-        if last_closed.get("side")==side and last_closed.get("anchor") is not None and abs(
-                setup["anchor"]-last_closed["anchor"])<=checked["metrics"]["zone"]:
-            after=[b for b in snapshot["bars"] if b.start>=timestamp(last_closed["closed_at"])]
-            excursion=max((side*((b.high if side==1 else b.low)-last_closed["anchor"]) for b in after),default=0)
-            if excursion<0.8*setup["a"] and setup["pattern"] not in ("RANGE_BREAKOUT","FAILED_BREAKOUT"):
-                base["candidates"].append(dict(setup_id=setup["id"],reason="SAME_ZONE_WITHOUT_NEW_INDEPENDENT_EXCURSION"));continue
-        local_bars=[b for b in snapshot["bars"] if not checked.get("history_gap") or b.start>=timestamp(checked["history_gap"])]
-        geom=price_geometry(local_bars,snapshot["warmup"],side,latest.price,setup["anchor"],
-                            setup["a"],setup["a10"],setup["pattern"],levels,checked["regime"])
-        for strike in strike_candidates(grid,latest.price,side):
-            qrow=dict(setup_id=setup["id"],pattern=setup["pattern"],side=side,strike=strike,
-                      spot=latest.price,refresh_at=iso(rt),geometry=geom,trigger_at=setup["trigger_at"])
-            base["candidates"].append(qrow)
-            def reject(reason):qrow["reason"]=reason
-            opt=chain.legs.get((strike,leg))
-            if not opt or side*(latest.price-strike)<=0:
-                reject("MISSING_ITM_CONTRACT");continue
-            meta=rows[opt.key];old_meta=old.get(opt.key)
-            if old_meta and (old_meta["side"]!=leg or old_meta["strike"]!=strike or old_meta["lot_size"]!=opt.lot):
-                reject("CONTRACT_IDENTITY_CHANGED");continue
-            bid,ask=(fresh_read(quotes.get(opt.key),k,slot,rt,r) for k in ("bid","ask"))
-            if not bid or not ask or ask.price<bid.price or ask.price<=STOP_POINTS:
-                reject("MISSING_OR_INVALID_EXECUTABLE_QUOTE");continue
-            if abs((bid.at-latest.at).total_seconds())>r.fresh:
-                reject("QUOTE_SPOT_TIME_SKEW");continue
-            spread=ask.price-bid.price
-            if spread>min(r.spread_max,r.spread_fraction*ask.price):
-                reject("WIDE_SPREAD");continue
-            if opt.volume is None or opt.volume<opt.lot or any(
-                (optional((quotes.get(opt.key) or {}).get(k),minimum=0) or 0)<opt.lot
-                for k in ("bid_size","ask_size") if (quotes.get(opt.key) or {}).get(k) is not None):
-                reject("INSUFFICIENT_LIQUIDITY");continue
-            if not timely_chain_row(meta,raw,snapshot["open"],r) or not timely_chain_row(old_meta,prior,snapshot["open"],r):
-                reject("STALE_OR_UNVERIFIABLE_CONTRACT_OI");continue
-            part=row_participation(meta,old_meta,(bid.price+ask.price)/2)
-            if part is None:
-                reject("MISSING_COMPARABLE_CONTRACT_OI");continue
-            qrow["participation"]=part
-            prev_spot=optional(prior.get("spot_value"),minimum=.01)
-            observed_move=side*(latest.price-prev_spot) if prev_spot is not None else None
-            # A retest might arrive against 3m net price; don't reject merely for negative net OI.
-            # Strong contrary fresh *option* evidence when underlying has actually moved this way matters.
-            if observed_move is not None and observed_move>=0.35*setup["a"] and part["mid_change"] < -max(spread,0.20*observed_move):
-                reject("CONTRADICTORY_PREMIUM_RESPONSE");continue
-            greek=fresh_greeks(meta,slot,rt)
-            greeks_time=meta.get("greeks_at") or meta.get("greeks_received_at") or raw.get("received_at")
-            try:greek=greek and max(slot,rt-timedelta(seconds=r.fresh))<=timestamp(greeks_time)<=rt
-            except INPUT_ERRORS:greek=False
-            delta=opt.delta if greek and opt.delta is not None and 0.15<=side*opt.delta<=1 else None
-            basis="GREEK_PROVIDER_OR_RECEIPT"
-            if delta is None:
-                # A measured sensitivity may substitute only from a real matched adjacent observation.
-                slope=part["mid_change"]/observed_move if observed_move is not None and abs(observed_move)>=0.35*setup["a"] else None
-                if slope is None or not 0.2<=slope<=1.0:
-                    reject("NO_TRUSTWORTHY_PREMIUM_SENSITIVITY");continue
-                delta=side*slope;basis="ADJACENT_OBSERVED_MID_RESPONSE"
-            gamma=opt.gamma if greek and opt.gamma is not None and 0<=opt.gamma<=.05 else 0.0
-            t1,t2=geom["distances"]
-            if t1<0.28*setup["a"] or t2<0.7*setup["a"] or t2<=t1:
-                reject("INSUFFICIENT_STRUCTURAL_ROOM");continue
-            remaining=(snapshot["exit"]-rt)/MINUTE
-            # Expected time from 3m volatility is a transparent heuristic, not calibrated probability.
-            speed=max(setup["a"]/3,0.01)
-            times=[max(3,d/speed) for d in (t1,t2)]
-            # Don't create an objective that cannot reasonably be reached before end of session.
-            if times[0]>remaining:
-                reject("INSUFFICIENT_SESSION_ROOM");continue
-            theta=optional(meta.get("theta_per_minute")) if greek else None
-            tick_size=optional(meta.get("tick_size"),minimum=0.000001) or 0.01
-            targets=[round(math.floor((bid.price+abs(delta)*d+0.5*gamma*d*d+min(0,theta or 0)*minutes+1e-9)/tick_size)*tick_size,4)
-                     for d,minutes in zip((t1,t2),times)]
-            if not ask.price<targets[0]<targets[1]:
-                reject("NO_POSITIVE_PROJECTED_PREMIUM_ROOM");continue
-            # Target distance relative to fixed stop is scored, not an added risk veto.
-            gain1,gain2=(x-ask.price for x in targets)
-            response=part["mid_change"]
-            oi_support=math.tanh(part["oi_change_pct"]/5)*(1 if response>=0 else -1)
-            quote_response=math.tanh(response/max(STOP_POINTS,spread))
-            # Reward/time, responsiveness, fresh participation and spread all inform ranking.
-            merit=setup["score"]+0.25*math.tanh(gain1/STOP_POINTS)+0.15*math.tanh(gain2/STOP_POINTS)
-            merit+=0.12*quote_response+0.07*oi_support-0.15*spread/STOP_POINTS-0.05*min(times[1]/max(remaining,1),2)
-            c=dict(key=opt.key,leg=leg,source=chain.source,expiry=chain.expiry,strike=strike,lot=opt.lot,
-                   bid=bid.price,ask=ask.price,time=iso(bid.at),spread=spread,delta=delta,gamma=gamma,
-                   iv=opt.iv,volume=opt.volume,sensitivity_basis=basis,greeks_time_basis=meta.get("greeks_at") or "receipt/unknown")
-            plan=dict(entry=ask.price,premium_stop=premium_stop_reference(ask.price,STOP_POINTS),
-                premium_targets=targets,spot_targets=geom["spot_targets"],target_basis=geom["target_basis"],
-                stop=setup["anchor"]-side*max(2,0.12*setup["a"]),times=times,
-                rr=[gain1/STOP_POINTS,gain2/STOP_POINTS],score=round(merit,6))
-            qrow.update(reason="QUALIFIED",contract=c,plan=plan,setup=setup,score=plan["score"])
-            ranked.append(qrow)
-    if not ranked:return {**base,"decision":"NO_EXECUTABLE_STRIKE"}
-    ranked.sort(key=lambda x:(x["score"],-x["contract"]["spread"],-abs(x["strike"]-latest.price)),reverse=True)
-    for i,row in enumerate(ranked,1):row["rank"]=i
-    return {**base,"decision":"QUALIFIED","selected":ranked[0]}
+        greek = fresh_greeks(meta, slot, rt) and max(slot, rt - timedelta(seconds=rules.fresh)) <= timestamp(greek_at) <= rt
+    except INPUT_ERRORS:
+        greek = False
+    delta = option.delta if greek and option.delta is not None and 0.15 <= side * option.delta <= 1 else None
+    basis = "GREEK_PROVIDER_OR_RECEIPT"
+    if delta is None:
+        slope = response / move if move is not None and abs(move) >= .35 * setup["a"] else None
+        if slope is None or not .2 <= slope <= 1:
+            return rejected("NO_TRUSTWORTHY_PREMIUM_SENSITIVITY", participation=participation)
+        delta, basis = side * slope, "ADJACENT_OBSERVED_MID_RESPONSE"
+    gamma = option.gamma if greek and option.gamma is not None and 0 <= option.gamma <= .05 else 0
+    theta = optional(meta.get("theta_per_minute")) if greek else None
+    tick = optional(meta.get("tick_size"), minimum=.000001) or .01
+    t1, t2 = geometry["distances"]
+    remaining = (snapshot["exit"] - rt) / MINUTE
+    speed = setup["a"] / 3
+    times = [max(3, distance / speed) for distance in (t1, t2)]
+    if t1 < .40 * setup["a"] or t2 <= t1 + .20 * setup["a"]:
+        return rejected("INSUFFICIENT_STRUCTURAL_ROOM", participation=participation)
+    if times[1] > remaining:
+        return rejected("INSUFFICIENT_SESSION_ROOM", participation=participation)
+    targets = [premium_projection(bid.price, delta, gamma, theta, tick, distance, minutes)
+               for distance, minutes in zip((t1, t2), times)]
+    if not ask.price < targets[0] < targets[1]:
+        return rejected("NO_POSITIVE_PROJECTED_PREMIUM_ROOM", participation=participation)
+    gains = [(target - ask.price) / STOP_POINTS for target in targets]
+    oi_change = participation["oi_change_pct"]
+    # Buildup and covering have different OI signs, but both can accompany rising premiums.
+    response_quality = math.tanh(response / max(STOP_POINTS, spread))
+    participation_weight = 1 + .4 * math.tanh(abs(oi_change) / 5) if oi_change is not None else 1
+    score = (setup["score"] + .32 * math.tanh(gains[0]) + .14 * math.tanh(gains[1])
+             + .12 * response_quality * participation_weight - .20 * spread / STOP_POINTS
+             - .10 * times[1] / remaining - .08 * min(2, geometry["structural_risk"] / setup["a"]))
+    contract = dict(key=key, leg=option.leg, source=raw["source"], expiry=raw["expiry"], strike=option.strike,
+                    lot=option.lot, bid=bid.price, ask=ask.price, time=iso(bid.at), spread=spread,
+                    delta=delta, gamma=gamma, iv=option.iv, volume=option.volume,
+                    sensitivity_basis=basis, greeks_time_basis=meta.get("greeks_at") or "receipt/unknown")
+    plan = dict(entry=ask.price, premium_stop=premium_stop_reference(ask.price, STOP_POINTS),
+                premium_targets=targets, spot_targets=geometry["spot_targets"], target_basis=geometry["target_basis"],
+                stop=setup["anchor"] - side * max(2, .12 * setup["a"]), times=times, rr=gains)
+    return dict(reason="QUALIFIED", contract=contract, plan=plan, participation=participation, score=round(score, 6))
+
+
+def evaluate_entries(snapshot, state, config, price):
+    rules, slot, at = config.rules, snapshot["scan"], snapshot["now"]
+    base = dict(candidates=[], slot=iso(slot), price_direction=price["regime"],
+                local_direction=price["local_direction"], opportunities=price["opportunities"])
+    if price["gap"]:
+        return {**base, "decision": price["gap"]}
+    if not slot <= at < min(slot + INTERVAL, snapshot["entry_end"]):
+        return {**base, "decision": "STALE_DISPATCH_OR_ENTRY_CUTOFF"}
+    if not price["opportunities"]:
+        return {**base, "decision": "NO_LOCAL_TRIGGER"}
+    if not price["local_direction"]:
+        return {**base, "decision": "COMPETING_LOCAL_DIRECTIONS"}
+    spot = fresh_read(snapshot.get("spot"), "last_price", slot, at, rules)
+    if not spot:
+        return {**base, "decision": "STALE_SPOT"}
+    raw = snapshot.get("chain")
+    chain, why = valid_chain(raw, snapshot, rules)
+    if why:
+        return {**base, "decision": why}
+    prior = previous_chain(raw, state["captures"], snapshot, rules)
+    if prior is None:
+        return {**base, "decision": "MISSING_PREVIOUS_COMPARABLE_CHAIN"}
+    refresh = snapshot.get("refresh") or {}
+    try:
+        rt, quotes = timestamp(refresh["received_at"]), refresh["quotes"]
+    except INPUT_ERRORS:
+        return {**base, "decision": "REFRESH_UNAVAILABLE"}
+    if not at <= rt < min(slot + INTERVAL, snapshot["entry_end"]):
+        return {**base, "decision": "REFRESH_OUTSIDE_SLOT"}
+    latest = fresh_read(quotes.get(INDEX), "last_price", slot, rt, rules)
+    if not latest or latest.at < spot.at or abs((latest.at - capture_time(raw)).total_seconds()) > rules.fresh:
+        return {**base, "decision": "REFRESH_SPOT_STALE"}
+    refreshed = select_price(price, latest.price)
+    side = refreshed["local_direction"]
+    if not refreshed["opportunities"]:
+        return {**base, "decision": "REFRESH_PRICE_INVALIDATED"}
+    if side != price["local_direction"]:
+        return {**base, "decision": "REFRESH_DIRECTION_CHANGED_OR_AMBIGUOUS"}
+    grid = sorted(set(snapshot.get("listed_grid") or chain.grid))
+    current, previous = record_rows(raw), record_rows(prior)
+    base.update(oi_route=raw.get("oi_basis", "OPTION_CHAIN"),
+                previous_oi_at=iso(capture_time(prior)), current_oi_at=iso(capture_time(raw)),
+                current_atm=nearest(grid, latest.price) if grid else None)
+    book = state.get("oi_levels", {})
+    levels = [*price["levels"], *oi_structure(book)]
+    strikes = strike_candidates(grid, latest.price, side)
+    leg, other_leg = ("CE", "PE") if side == 1 else ("PE", "CE")
+    strike_step = min((upper - lower for lower, upper in pairwise(grid)), default=0)
+    observed_at = base["current_oi_at"]
+    opposite_flow = []
+    for item in book.values():
+        if (not item.get("interest") or item.get("last_observed") != observed_at
+                or abs(item["level"] - latest.price) > strike_step):
+            continue
+        own, other = (item["interest"][key]["flow"] for key in (leg, other_leg))
+        if own and other:
+            opposite_flow.append(other["mid_change"] - own["mid_change"])
+    base["paired_premium_response"] = median(opposite_flow) if opposite_flow else None
+    ranked = []
+    for setup in refreshed["opportunities"]:
+        if setup["side"] != side:
+            continue
+        last = state.get("last_closed_setup") or {}
+        since_exit = setup["test_at"] if last.get("side") == side else setup["trigger_at"]
+        if (setup["episode"] in state["retired_episodes"] or
+                (state.get("last_exit_at") and since_exit <= state["last_exit_at"])):
+            base["candidates"].append(dict(setup_id=setup["id"], reason="FRESH_INDEPENDENT_SETUP_REQUIRED"))
+            continue
+        if last.get("side") == side and last.get("anchor") is not None and abs(
+                setup["anchor"] - last["anchor"]) < level_zone(setup["a"]):
+            closes = [bar.close for bar in snapshot["bars"] if bar.start >= timestamp(last["closed_at"])]
+            if not closes or max(side * (close - last["anchor"]) for close in closes) < .9 * setup["a"]:
+                base["candidates"].append(dict(setup_id=setup["id"], reason="SAME_ZONE_NO_NEW_EXCURSION"))
+                continue
+        geometry = price_geometry(snapshot["bars"], levels, setup, latest.price)
+        for strike in strikes:
+            option = chain.legs.get((strike, leg))
+            key = option.key if option else None
+            result = qualify_strike(snapshot, rules, setup, geometry, option, raw, current.get(key),
+                                    prior, previous.get(key), quotes, latest, rt)
+            row = dict(setup_id=setup["id"], pattern=setup["pattern"], side=side, strike=strike,
+                       spot=latest.price, refresh_at=iso(rt), geometry=geometry, trigger_at=setup["trigger_at"],
+                       **result)
+            base["candidates"].append(row)
+            if result["reason"] == "QUALIFIED":
+                opposing = base["paired_premium_response"]
+                if price.get("boxed") and opposing is not None and result["participation"]["mid_change"] < 0:
+                    row["score"] -= .18 * math.tanh(max(0, opposing) / STOP_POINTS)
+                ranked.append({**row, "setup": setup})
+    if not ranked:
+        return {**base, "decision": "NO_EXECUTABLE_STRIKE"}
+    ranked.sort(key=lambda x: (x["score"], -x["contract"]["spread"], -abs(x["strike"] - latest.price)), reverse=True)
+    return {**base, "decision": "QUALIFIED", "selected": ranked[0]}
 
 
 def open_position(row, snapshot, config):
@@ -1595,7 +1825,8 @@ def close_position(snapshot,state,p,events,observed,reason,bid=None,spot=None,am
     kind="T2" if reason=="SECOND_OBJECTIVE" else "SL/EXIT"
     position_event(state,events,kind,p,snapshot["now"],reason,observed,premium=bid,spot=spot,
                    exit_premium_reference=bid,exit_premium_basis="OBSERVED_BID" if bid is not None else "UNKNOWN",
-                   exit_fraction=fraction,reference_result_points=points,ambiguity=ambiguity,gap_from=p.get("gap_from"))
+                   exit_fraction=fraction,reference_result_points=points,ambiguity=ambiguity or p.get("trade_stop_ambiguity"), gap_from=p.get("gap_from"),
+                   quote_at=iso(observed) if bid is not None and reason != "SESSION_EXIT" else p.get("last_quote_at"))
     state.update(last_exit_slot=iso(snapshot["scan"]),last_exit_at=iso(observed),
                  last_closed_setup={"side":p["side"],"anchor":p.get("protection",p["stop"]),
                                     "closed_at":iso(observed),"reason":reason})
@@ -1603,157 +1834,302 @@ def close_position(snapshot,state,p,events,observed,reason,bid=None,spot=None,am
     return dict(action=p["status"],reason=reason,premium=bid,ambiguity=ambiguity)
 
 
-def manage_position(snapshot,state,price,r,events):
-    p=state.get("position")
-    if not p:return {"action":"FLAT"}
-    if p.get("status")=="EXIT_UNCERTAIN":return {"action":"EXIT_UNCERTAIN"}
-    at,slot=snapshot["now"],snapshot["scan"]; opened=timestamp(p["opened_at"])
-    # Retain original plan for migrated positions. Don't silently recalculate their risk/targets.
-    if any(p.get(k) is None for k in ("premium_stop","stop","target","target2")):
-        state["migration_blocker"]="UNRESOLVED_ORIGINAL_RISK_PLAN";return {"action":"MIGRATION_BLOCKED"}
-    side=p["side"]; tape=snapshot.get("position_tape") or {}
-    same=(tape.get("source")==p.get("provider") and tape.get("key")==p.get("instrument_key") and tape.get("expiry")==p.get("expiry"))
-    q=fresh_read(tape.get("quote"),"bid",slot,at,r) if same else None
-    spot=fresh_read(tape.get("spot_quote"),"last_price",slot,at,r) if same else None
-    if spot is None:spot=fresh_read(snapshot.get("spot"),"last_price",slot,at,r)
-    cursor=timestamp(p.get("monitored_through",p["opened_at"]))
-    options={b.start+MINUTE:b for b in snapshot.get("options",[]) if same and b.start>=opened and b.volume>0}
-    bars=[b for b in snapshot.get("bars",[]) if b.start>=opened and b.start+MINUTE>cursor]
-    previous_breach=p.get("breach_count",0)
-    # Evaluate elapsed completed candles in chronological order, never use a current bid as an old bid.
-    previous_known=timestamp(p["last_structure_at"]) if p.get("last_structure_at") else None
-    for b in bars:
-        known=b.start+MINUTE; ob=options.get(known)
-        if previous_known and known-previous_known!=MINUTE:previous_breach=0
-        p["last_structure_at"]=iso(known);previous_known=known
-        if ob is None:p.setdefault("gap_from",iso(known))
-        if ob and ob.low<=p["premium_stop"]:
-            changed=timestamp(p["t1_at"]) if p.get("t1_at") else None
-            if changed and ob.start<changed<known:
-                # OHLC can include prices before T1 raised the stop. Do not retroactively apply the new stop.
-                p.setdefault("gap_from",iso(changed));p["stop_order_ambiguity"]="T1_STOP_CHANGED_INSIDE_CANDLE"
-            else:
-                return close_position(snapshot,state,p,events,known,"PREMIUM_STOP_TRADE_TOUCH",None,b.close,
-                                      "Trade OHLC low touched stop; bid/fill and within-bar ordering unknown")
-        previous_breach=previous_breach+1 if side*(b.close-p["stop"])<=0 else 0
-        p["breach_count"]=previous_breach
-        p["monitored_through"]=iso(known)
-        if previous_breach>=2:
-            return close_position(snapshot,state,p,events,known,"STRUCTURAL_INVALIDATION",None,b.close,
-                                  "Two completed closes beyond original protection; historical executable bid unavailable")
-    # Record gap even if no bars at a missed scan. Current fresh bid stays actionable despite missing chain.
-    if slot>cursor+MINUTE and not options:p.setdefault("gap_from",iso(cursor+MINUTE))
-    if q and q.at>opened and iso(q.at)>p.get("last_quote_at",""):
-        v=q.price;p["last_quote_at"]=iso(q.at)
-        paired=spot and spot.at>opened and abs((spot.at-q.at).total_seconds())<=r.fresh
-        sp=spot.price if paired else None
-        if v<=p["premium_stop"]:
-            return close_position(snapshot,state,p,events,q.at,"PREMIUM_STOP",v,sp)
-        # A bid alone cannot prove a paired spot objective; spot alone cannot prove a premium objective.
-        targets=p.get("premium_targets")
-        if targets and len(targets)==2 and paired:
-            known=max(q.at,spot.at)
-            if not p.get("target1_hit") and side*(sp-p["target"])>=0 and v>=targets[0]:
-                p.update(target1_hit=True,status="T1_REACHED",fraction=0.5,t1_premium_reference=v,
-                         t1_premium_basis="OBSERVED_BID",t1_at=iso(known))
-                old_stop=p["premium_stop"]; p["premium_stop"]=max(old_stop,premium_stop_reference(v,STOP_POINTS))
-                position_event(state,events,"T1",p,at,"FIRST_OBJECTIVE",known,spot=sp,premium=v,
-                               t1_premium_reference=v,t1_premium_basis="OBSERVED_BID",old_stop=old_stop,
-                               new_stop=p["premium_stop"],gap_from=p.get("gap_from"))
-            if p.get("target1_hit") and side*(sp-p["target2"])>=0 and v>=targets[1]:
-                return close_position(snapshot,state,p,events,known,"SECOND_OBJECTIVE",v,sp)
-        # Decay management: post-T1 persistent same-contract weakness only with local price structure failure.
-        history=p.setdefault("bid_history",[]);history.append([iso(q.at),v,sp]);del history[:-3]
-        if p.get("target1_hit") and len(history)==3 and all(x[2] is not None for x in history):
-            consecutive=all(0<(timestamp(y[0])-timestamp(x[0])).total_seconds()<=240 for x,y in pairwise(history))
-            weak=history[0][1]>history[1][1]>history[2][1] and history[0][1]-v>=0.4*STOP_POINTS
-            # Detect adverse closes through latest *known* defended swing, not a one-candle wobble.
-            known_bars=[b for b in snapshot.get("bars",[]) if b.start+MINUTE<=slot and b.start>=opened]
-            pivots=local_pivots(known_bars[:-2],-side) if len(known_bars)>=6 else []
-            if consecutive and weak and pivots:
-                level=pivots[-1][1];reversal=all(side*(b.close-level)<0 for b in known_bars[-2:])
-                if reversal:
-                    return close_position(snapshot,state,p,events,q.at,"POST_T1_STRUCTURE_AND_PREMIUM_WEAKNESS",v,sp)
-    if at>=snapshot["exit"] or opened.date()!=at.date():
-        return close_position(snapshot,state,p,events,at,"SESSION_EXIT",q.price if q else None,spot.price if spot else None)
-    return dict(action="HOLD" if q else "DATA_GAP",premium=q.price if q else None,
-                premium_stop=p["premium_stop"],gap_from=p.get("gap_from"),fraction=p.get("fraction"),
-                target_status="PAIRED" if p.get("premium_targets") else "LEGACY_TARGETS_UNVERIFIED")
+def held_prices(snapshot, p, rules):
+    tape = snapshot.get("position_tape") or {}
+    same = (tape.get("source"), tape.get("key"), tape.get("expiry")) == (
+        p.get("provider"), p.get("instrument_key"), p.get("expiry")
+    )
+    slot, at = snapshot["scan"], snapshot["now"]
+    quote = fresh_read(tape.get("quote"), "bid", slot, at, rules) if same else None
+    spot = fresh_read(tape.get("spot_quote"), "last_price", slot, at, rules) if same else None
+    return same, quote, spot or fresh_read(snapshot.get("spot"), "last_price", slot, at, rules)
 
 
-def process_scan(raw_snapshot,prior_state,config=ScanConfig(),model=None):
-    # Same held-contract tape may be supplied by deterministic offline replay adapter.
-    supplied=prior_state.get("position")
-    if supplied and not raw_snapshot.get("position_tape"):
-        tape=(raw_snapshot.get("instrument_tapes") or {}).get(supplied.get("instrument_key"))
-        if tape:raw_snapshot={**raw_snapshot,"position_tape":tape,"option_minutes":tape.get("option_minutes",[])}
-    snapshot=normalize_snapshot(raw_snapshot)
-    state=copy.deepcopy(prior_state);state.setdefault("outbox",[])
-    slot=snapshot["scan"];day=snapshot["open"].date().isoformat();events=[]
-    if state.get("v2_session")!=day or state.get("unified_schema")!=ENGINE_SCHEMA:
-        state.update(v2_session=day,unified_schema=ENGINE_SCHEMA,captures=[],retired_episodes=[],trial_quote_watch={})
-        # Retain active plan and unresolved outbox. Never reset them during migration.
-        for k in ("price","last_slot","last_exit_slot","last_closed_setup","v2_provider_prices"):
-            state.pop(k,None)
-    if state.get("last_slot","")>iso(slot):
-        return state,{"decision":"OUT_OF_ORDER_SCAN"},{"management":{"action":"NOT_PROCESSED"}},events
-    raw=snapshot.get("chain")
-    if raw:snapshot["chain"]=trial_chain_metadata(raw)
-    tick=fresh_read(snapshot.get("spot"),"last_price",slot,snapshot["now"],config.rules)
-    previous=(state.get("price") or {}).get("protected",0)
-    price=discover_price(snapshot["bars"],snapshot["warmup"],slot,tick.price if tick else None,previous)
-    state["price"]={**price,"session":iso(snapshot["open"]),"provider":snapshot.get("source")}
-    active=state.get("position")
-    if active and config.mode=="live":
-        pending=next((e for e in state["outbox"] if e.get("kind")=="ENTRY" and e["position"]["id"]==active["id"]
-                      and e.get("status") in ("PENDING","CLAIMED") and not e.get("attempted_at")),None)
-        if pending and entry_delivery_expired(pending,snapshot["now"]):
-            expire_unattempted_entry(state,pending,snapshot["now"])
-    managed=manage_position(snapshot,state,price,config.rules,events)
-    duplicate=state.get("last_slot")==iso(slot)
-    decision=dict(decision="DUPLICATE_SCAN") if duplicate else evaluate_entries(snapshot,state,config,price,model)
-    blocked=state.get("position") or state.get("migration_blocker") or state.get("last_exit_slot")==iso(slot) or any(
-        e.get("status") in ("PENDING","CLAIMED","DELIVERY_UNCERTAIN") for e in state["outbox"])
-    enabled=config.mode=="replay" or (config.mode=="live" and os.environ.get(ENTRY_APPROVAL_ENV)=="1")
-    if decision.get("selected"):
-        if blocked:decision["decision"]="POSITION_OR_OUTBOX_UNRESOLVED"
-        elif not enabled:decision["decision"]="SHADOW_ENTRY_DISABLED"
-        else:
-            row=decision["selected"];p=open_position(row,snapshot,config)
-            state["position"]=p; state.setdefault("retired_episodes",[]).append(row["setup"]["episode"])
-            position_event(state,events,"ENTRY",p,timestamp(row["refresh_at"]),p["pattern"],
-                           timestamp(row["refresh_at"]),quote_at=p["quote_at"],execution=p["entry_evidence"])
-            decision["decision"]="ENTRY"
-    # Bounded same-session OI snapshots. Not historical training.
-    chain=snapshot.get("chain")
+def monitor_structure(snapshot, p, same, quote):
+    """Process closed candles before a later bid. Trade lows only qualify uncertainty."""
+    opened = timestamp(p["opened_at"])
+    cursor = timestamp(p.get("monitored_through", p["opened_at"]))
+    floor = p["premium_stop"]
+    changed = timestamp(p["premium_stop_at"]) if p.get("premium_stop_at") else None
+    if same:
+        for bar in snapshot.get("options", []):
+            known = bar.start + MINUTE
+            if bar.start < opened or known <= cursor or not bar.volume:
+                continue
+            if bar.low <= floor:
+                p.setdefault("trade_stop_ambiguity", iso(known))
+                if changed and bar.start < changed:
+                    p.setdefault("stop_order_ambiguity", "FLOOR_CHANGED_INSIDE_CANDLE")
+    previous = timestamp(p["last_structure_at"]) if p.get("last_structure_at") else None
+    breach = p.get("breach_count", 0)
+    for bar in snapshot.get("bars", []):
+        known = bar.start + MINUTE
+        if bar.start < opened or known <= cursor:
+            continue
+        if previous and known - previous != MINUTE:
+            breach = 0
+            p.setdefault("gap_from", iso(previous + MINUTE))
+        previous = known
+        breach = breach + 1 if p["side"] * (bar.close - p["stop"]) <= 0 else 0
+        p.update(last_structure_at=iso(known), monitored_through=iso(known), breach_count=breach)
+        if breach >= 2:
+            if quote and quote.at == known and quote.price <= floor:
+                return known, quote.price, bar.close, "PREMIUM_STOP"
+            return known, None, bar.close, "STRUCTURAL_INVALIDATION"
+    return None
+
+
+def extension_levels(snapshot, p, rules):
+    bars, side = snapshot["bars"], p["side"]
+    price_levels = structural_levels(bars, snapshot["warmup"], snapshot["open"], [])
+    raw = snapshot.get("chain")
+    chain, problem = valid_chain(raw, snapshot, rules)
+    if not problem and chain.expiry == p["expiry"] and chain.source == p["provider"]:
+        pairs = paired_oi(raw, None, snapshot, rules)
+        leg = "CE" if side == 1 else "PE"
+        ranked = sorted(pairs, key=lambda level: pairs[level][leg]["oi"], reverse=True)[:6]
+        price_levels.extend((level, -side, "ACTIVE_OI_WALL") for level in ranked
+                            if preferred_role({key: value["oi"] for key, value in pairs[level].items()}) == -side)
+    return price_levels
+
+
+def extend_runner(snapshot, p, rules, quote, spot, targets):
+    side = p["side"]
+    bars = snapshot["bars"][-3:]
+    if (len(bars) < 3 or gaps_at(bars) or quote.price >= targets[1]
+            or not all(side * (bar.close - p["target"]) >= .12 * p["a"] for bar in bars[-2:])
+            or side * (bars[-1].close - bars[0].close) < .30 * p["a"]
+            or side * (p["target2"] - spot) > .72 * p["a"]
+            or quote.price < targets[0] + .25 * (targets[1] - targets[0])):
+        return
+    remaining = (snapshot["exit"] - snapshot["now"]) / MINUTE
+    reachable = p["a"] * min(3, remaining / 3)
+    candidates = [(side * (level - spot), level, source)
+                  for level, role, source in extension_levels(snapshot, p, rules)
+                  if role == -side and side * (level - p["target2"]) >= .55 * p["a"]
+                  and 0 < side * (level - spot) <= reachable]
+    if not candidates:
+        return
+    distance, level, source = min(candidates)
+    raw = snapshot.get("chain") or {}
+    matches_chain = raw.get("expiry") == p["expiry"] and raw.get("source") == p["provider"]
+    row = record_rows(raw).get(p["instrument_key"]) if matches_chain else None
+    contract = (snapshot.get("position_tape") or {}).get("quote") or {}
+    greek = contract.get("contract") or {}
+    stamp = greek.get("greeks_at")
+    delta = optional(greek.get("delta"))
+    if row and fresh_greeks(row, snapshot["scan"], snapshot["now"]):
+        stamp = row.get("greeks_at") or row.get("greeks_received_at") or raw["received_at"]
+        delta = optional(row.get("delta"))
     try:
-        validated,why=valid_chain(chain,snapshot,config.rules)
-        if validated and not any(c.get("source")==chain.get("source") and
-            slot_at(snapshot["open"],timestamp(c["received_at"]))==slot for c in state["captures"]):
-            grid=sorted(set(snapshot.get("listed_grid") or validated.grid))
-            keep=set(window_for(grid,tick.price)) if tick else set()
-            if tick and grid:
-                idx=grid.index(nearest(grid,tick.price));keep.update(grid[max(0,idx-4):idx+5])
-            position=state.get("position") or {}
-            compact=[row for row in record_rows(chain).values() if row["strike"] in keep or row["instrument_key"]==position.get("instrument_key")]
-            state["captures"].append({**chain,"rows":compact,"spot_value":tick.price if tick else None})
-            del state["captures"][:-8]
+        observed = timestamp(stamp)
+        fresh = snapshot["scan"] <= observed <= snapshot["now"] and abs(observed-quote.at).total_seconds() <= rules.fresh
     except INPUT_ERRORS:
-        decision["capture_status"]="INVALID_CAPTURE_NOT_RETAINED"
-    state["last_slot"]=iso(slot)
-    audit=dict(slot=iso(slot),dispatch_at=iso(snapshot["dispatch"]),decision_at=iso(snapshot["now"]),
-               provider=snapshot.get("source"),regime=price.get("regime"),protected=price.get("protected"),
-               local_direction=price.get("local_direction"),price_gap=price.get("gap"),price_context=price,
-               management=managed,entry_mode="MODELED_REPLAY" if config.mode=="replay" else "APPROVED_LIVE" if enabled else "ENTRY_DISABLED",
-               model_hash=None,rule_hash=fingerprint(vars(config.rules),ENGINE_SCHEMA))
-    return state,decision,audit,events
+        fresh = False
+    if not fresh or delta is None or not .15 <= side * delta <= 1:
+        return
+    observed = premium_projection(quote.price, delta, 0, None, .01, distance, 0)
+    if observed <= targets[1]:
+        return
+    p["target2"] = level
+    p["premium_targets"] = [targets[0], observed]
+    p["target_basis"] = [p.get("target_basis", ["ORIGINAL_PLAN"])[0], source]
+    p["target2_extended_at"] = iso(quote.at)
 
 
-def replay_session(snapshots, config=ScanConfig(), model=None, initial_state=None):
+def manage_position(snapshot, state, _price, rules, events):
+    p = state.get("position")
+    if not p:
+        return {"action": "FLAT"}
+    if p.get("status") == "EXIT_UNCERTAIN":
+        return {"action": "EXIT_UNCERTAIN"}
+    if any(p.get(key) is None for key in ("premium_stop", "stop", "target", "target2")):
+        state["migration_blocker"] = "UNRESOLVED_ORIGINAL_RISK_PLAN"
+        return {"action": "MIGRATION_BLOCKED"}
+    at, slot = snapshot["now"], snapshot["scan"]
+    opened = timestamp(p["opened_at"])
+    if opened.date() != at.date():
+        return close_position(snapshot, state, p, events, at, "SESSION_EXIT", ambiguity="Prior session quote unavailable")
+    same, quote, spot = held_prices(snapshot, p, rules)
+    cursor = timestamp(p.get("monitored_through", p["opened_at"]))
+    last_quote = timestamp(p["last_quote_at"]) if p.get("last_quote_at") else opened
+    if quote and quote.at <= last_quote:
+        quote = None
+    if (slot > cursor + MINUTE and (not same or not snapshot.get("options"))) or not quote:
+        p.setdefault("gap_from", iso(min(at, max(opened, cursor) + MINUTE)))
+    if failure := monitor_structure(snapshot, p, same, quote):
+        observed, bid, closing_spot, reason = failure
+        return close_position(snapshot, state, p, events, observed, reason, bid, closing_spot,
+                              "Earlier executable bid unavailable" if bid is None else None)
+    if quote:
+        v = quote.price
+        p["last_quote_at"] = iso(quote.at)
+        p["bid_min"] = min(v, p.get("bid_min", v))
+        p["bid_max"] = max(v, p.get("bid_max", v))
+        paired = spot and opened < spot.at <= at and abs((spot.at - quote.at).total_seconds()) <= rules.fresh
+        sp = spot.price if paired else None
+        if v <= p["premium_stop"]:
+            return close_position(snapshot, state, p, events, quote.at, "PREMIUM_STOP", v, sp)
+        targets = p.get("premium_targets")
+        if targets and len(targets) == 2:
+            reached = p.get("target1_hit")
+            if not reached and v >= targets[0]:
+                old_stop = p["premium_stop"]
+                p.update(target1_hit=True, status="T1_REACHED", fraction=.5, t1_premium_reference=v,
+                         t1_premium_basis="OBSERVED_BID", t1_at=iso(quote.at),
+                         premium_stop=max(old_stop, targets[0]), premium_stop_at=iso(quote.at))
+                position_event(state, events, "T1", p, at, "FIRST_OBJECTIVE", quote.at, spot=sp, premium=v,
+                               quote_at=iso(quote.at), t1_premium_reference=v, t1_premium_basis="OBSERVED_BID",
+                               old_stop=old_stop, new_stop=p["premium_stop"], gap_from=p.get("gap_from"),
+                               trade_stop_ambiguity=p.get("trade_stop_ambiguity"))
+            if p.get("target1_hit") and v >= targets[1]:
+                return close_position(snapshot, state, p, events, quote.at, "SECOND_OBJECTIVE", v, sp)
+            if reached and sp is not None and snapshot.get("bars"):
+                extend_runner(snapshot, p, rules, quote, sp, targets)
+        history = p.setdefault("bid_history", [])
+        history.append([iso(quote.at), v, sp])
+        del history[:-3]
+        if p.get("target1_hit") and len(history) == 3 and all(row[2] is not None for row in history):
+            consecutive = all(0 < (timestamp(b[0]) - timestamp(a[0])).total_seconds() <= 240
+                              for a, b in pairwise(history))
+            weak = history[0][1] > history[1][1] > v and history[0][1] - v >= .4 * STOP_POINTS
+            bars = [bar for bar in snapshot.get("bars", []) if bar.start >= opened]
+            pivots = local_pivots(bars[:-2], -p["side"]) if len(bars) >= 6 else []
+            if consecutive and weak and pivots and not gaps_at(bars[-3:]):
+                level = pivots[-1][1]
+                if all(p["side"] * (bar.close - level) < 0 for bar in bars[-2:]):
+                    return close_position(snapshot, state, p, events, quote.at,
+                                          "POST_T1_STRUCTURE_AND_PREMIUM_WEAKNESS", v, sp)
+    if at >= snapshot["exit"]:
+        return close_position(snapshot, state, p, events, at, "SESSION_EXIT",
+                              quote.price if quote else None, spot.price if spot else None)
+    return dict(action="HOLD" if quote else "DATA_GAP", premium=quote.price if quote else None,
+                premium_stop=p["premium_stop"], gap_from=p.get("gap_from"), fraction=p.get("fraction"),
+                trade_stop_ambiguity=p.get("trade_stop_ambiguity"), target2_extended_at=p.get("target2_extended_at"))
+
+
+def process_scan(raw_snapshot, prior_state, config=ScanConfig()):
+    supplied = prior_state.get("position")
+    if supplied and not raw_snapshot.get("position_tape"):
+        tape = (raw_snapshot.get("instrument_tapes") or {}).get(supplied.get("instrument_key"))
+        if tape:
+            raw_snapshot = {**raw_snapshot, "position_tape": tape, "option_minutes": tape.get("option_minutes", [])}
+    snapshot = normalize_snapshot(raw_snapshot)
+    state = copy.deepcopy(prior_state)
+    state.setdefault("outbox", [])
+    slot, at = snapshot["scan"], snapshot["now"]
+    day, events = snapshot["open"].date().isoformat(), []
+    if state.get("v2_session", "") > day or state.get("last_slot", "") > iso(slot) or state.get("last_decision_at", "") > iso(at):
+        return state, {"decision": "OUT_OF_ORDER_SCAN"}, {"management": {"action": "NOT_PROCESSED"}}, events
+    if state.get("v2_session") != day or state.get("unified_schema") != ENGINE_SCHEMA:
+        same_session = state.get("v2_session") == day
+        state.update(v2_session=day, unified_schema=ENGINE_SCHEMA, captures=[], retired_episodes=[],
+                     oi_levels={}, structure_memory={})
+        for key in ("price", "v2_provider_prices", "trial_quote_watch"):
+            state.pop(key, None)
+        if not same_session:
+            for key in ("last_slot", "last_exit_slot", "last_closed_setup", "oi_identity", "last_decision_at"):
+                state.pop(key, None)
+    same_slot = state.get("last_slot") == iso(slot)
+    retry = state.get("last_scan_status") in (
+        "MISSING_LATEST_CLOSED_MINUTE", "INSUFFICIENT_CONTIGUOUS_CANDLES", "INVALID_SPOT_CANDLES",
+    )
+    duplicate = same_slot and not retry
+    raw = snapshot.get("chain")
+    if raw:
+        try:
+            snapshot["chain"] = raw = trial_chain_metadata(raw)
+        except INPUT_ERRORS:
+            snapshot["chain"] = raw = None
+    chain, chain_issue = valid_chain(raw, snapshot, config.rules)
+    if chain_issue:
+        chain = None
+    source = snapshot.get("source")
+    identity = state.get("oi_identity") or []
+    expiry = snapshot.get("listed_expiry") or (chain.expiry if chain else identity[1] if identity and identity[0] == source else None)
+    if identity != [source, expiry]:
+        state.update(oi_identity=[source, expiry], oi_levels={}, captures=[])
+    book = state["oi_levels"]
+    opening, previous_levels = opening_levels(snapshot.get("opening_map"), snapshot, expiry)
+    for strike, values in previous_levels:
+        item = book.setdefault(str(float(strike)), new_oi_level(strike))
+        item["opened"] = values
+    tick = fresh_read(snapshot.get("spot"), "last_price", slot, at, config.rules)
+    price = discover_structure(snapshot, state["structure_memory"], book, opening)
+    price = select_price(price, tick.price if tick else price["last_close"]) if price["last_close"] is not None else {
+        **price, "opportunities": [], "local_direction": 0}
+    if chain and not duplicate:
+        previous = previous_chain(raw, state["captures"], snapshot, config.rules)
+        pairs = paired_oi(raw, previous, snapshot, config.rules)
+        at_spot = tick.price if tick else price["last_close"]
+        if at_spot is not None:
+            observe_oi(book, pairs, capture_time(raw), at_spot)
+    state["price"] = {"protected": price["protected"], "regime": price["regime"]}
+    active = state.get("position")
+    if active and config.mode == "live":
+        pending = next((e for e in state["outbox"] if e.get("kind") == "ENTRY" and e["position"]["id"] == active["id"]
+                        and e.get("status") in ("PENDING", "CLAIMED") and not e.get("attempted_at")), None)
+        if pending and entry_delivery_expired(pending, at):
+            expire_unattempted_entry(state, pending, at)
+    managed = manage_position(snapshot, state, price, config.rules, events)
+    decision = {"decision": "DUPLICATE_SCAN"} if duplicate else evaluate_entries(snapshot, state, config, price)
+    blockers = []
+    if state.get("position"):
+        blockers.append("ACTIVE_POSITION")
+    if state.get("migration_blocker"):
+        blockers.append("STATE_MIGRATION")
+    if state.get("last_exit_slot") == iso(slot):
+        blockers.append("EXIT_IN_CURRENT_SLOT")
+    if any(event.get("status") in ("PENDING", "CLAIMED", "DELIVERY_UNCERTAIN") for event in state["outbox"]):
+        blockers.append("UNRESOLVED_NOTIFICATION")
+    enabled = config.mode == "replay" or (config.mode == "live" and os.environ.get(ENTRY_APPROVAL_ENV) == "1")
+    if decision.get("selected"):
+        if blockers:
+            decision.update(decision="POSITION_OR_OUTBOX_UNRESOLVED", blockers=blockers)
+        elif not enabled:
+            decision["decision"] = "SHADOW_ENTRY_DISABLED"
+        else:
+            row = decision["selected"]
+            p = open_position(row, snapshot, config)
+            state["position"] = p
+            state["retired_episodes"].append(row["setup"]["episode"])
+            del state["retired_episodes"][:-120]
+            position_event(state, events, "ENTRY", p, timestamp(row["refresh_at"]), p["pattern"],
+                           timestamp(p["quote_at"]), quote_at=p["quote_at"], execution=p["entry_evidence"])
+            decision["decision"] = "ENTRY"
+    if chain and not any(slot_at(snapshot["open"], capture_time(c)) == slot for c in state["captures"]):
+        grid = sorted(set(snapshot.get("listed_grid") or chain.grid))
+        keep = set()
+        if tick and grid:
+            center = grid.index(nearest(grid, tick.price))
+            keep.update(grid[max(0, center - 5):center + 6])
+        keep.update(item["level"] for item in book.values() if item.get("concentration"))
+        position = state.get("position") or {}
+        compact = [row for row in record_rows(raw).values()
+                   if row["strike"] in keep or row["instrument_key"] == position.get("instrument_key")]
+        state["captures"].append({**raw, "rows": compact, "spot_value": tick.price if tick else None})
+        del state["captures"][:-2]
+    state.update(last_slot=iso(slot), last_decision_at=iso(at))
+    if not duplicate:
+        state["last_scan_status"] = decision["decision"]
+    levels_audit = [
+        {key: item[key] for key in ("level", "interaction", "accepted", "tests", "last_observed")}
+        for item in book.values()
+    ]
+    price_audit = {key: value for key, value in price.items() if key != "triggers"}
+    audit = dict(slot=iso(slot), dispatch_at=iso(snapshot["dispatch"]), decision_at=iso(at),
+                 provider=source, regime=price["regime"], protected=price["protected"], local_direction=price["local_direction"],
+                 price_gap=price["gap"], price_context=price_audit, oi_levels=levels_audit, chain_issue=chain_issue,
+                 management=managed, entry_mode="MODELED_REPLAY" if config.mode == "replay" else "APPROVED_LIVE" if enabled else "ENTRY_DISABLED",
+                 rule_hash=fingerprint(vars(config.rules), ENGINE_SCHEMA))
+    return state, decision, audit, events
+
+
+def replay_session(snapshots, config=ScanConfig(), initial_state=None):
     state = initial_state or {"position": None, "outbox": []}
     results = []
     for snapshot in snapshots:
-        state, decision, audit, events = process_scan(snapshot, state, config, model)
+        state, decision, audit, events = process_scan(snapshot, state, config)
         results.append({"decision": decision, "audit": audit, "events": events})
     return state, results
 
@@ -1840,11 +2216,14 @@ def entry_delivery_expired(item, now):
 
 
 def expire_unattempted_entry(state, item, now):
+    position_id = item["position"]["id"]
     item.update(status="EXPIRED", expired_at=iso(now), smtp_stage="EXPIRED_WITHOUT_ATTEMPT")
+    for event in state["outbox"]:
+        if event["position"]["id"] == position_id and event.get("status") in ("PENDING", "CLAIMED"):
+            event.update(status="EXPIRED", expired_at=iso(now), smtp_stage="ENTRY_NEVER_SUBMITTED")
     position = state.get("position")
-    if not position or position["id"] != item["position"]["id"]:
-        return
-    state.update(position=None, last_expired_entry=position["id"])
+    if position and position["id"] == position_id:
+        state.update(position=None, last_expired_entry=position_id)
 
 
 def migration_provider(position, state):
@@ -1988,25 +2367,6 @@ def warmup_for(state, feed, opens, errors):
     return value
 
 
-def upcoming_session(state, feed, day, expiry, errors):
-    if not expiry or expiry == day.isoformat():
-        return None
-    calendar = state.setdefault("v2_next_session", {})
-    if calendar.get("from") == day.isoformat():
-        return calendar["day"]
-    for offset in range(1, 8):
-        future = day + timedelta(days=offset)
-        try:
-            session = feed.session(future)
-        except INPUT_ERRORS:
-            errors["next_session"] = "CALENDAR_UNAVAILABLE"
-            return None
-        if session:
-            calendar.update({"from": day.isoformat(), "day": future.isoformat()})
-            return calendar["day"]
-    return None
-
-
 def option_snapshot(state, feed, expiry, listed, spot, slot, clock, errors):
     """Retry within this slot, then keep comparable OI on the recovered route."""
     grid = sorted({item["strike"] for item in listed})
@@ -2016,8 +2376,13 @@ def option_snapshot(state, feed, expiry, listed, spot, slot, clock, errors):
         return None, []
     atm = nearest(grid, spot.price)
     center = grid.index(atm)
-    # Retain one adjacent strike beyond the trading wing for ATM drift.
-    band = set(grid[max(0, center - 4) : center + 5])
+    # Track the two-sided OI ladder and keep the saved pre-open concentrations in scope.
+    band = set(grid[max(0, center - OPENING_REFERENCE_WING):center + OPENING_REFERENCE_WING + 1])
+    mapping = state.get("map") or {}
+    if mapping.get("expiry") == expiry:
+        band.update(row["price"] for row in mapping.get("levels", []) if "price" in row)
+    band.update(item["level"] for item in state.get("oi_levels", {}).values()
+                if item["interaction"] in ("TESTING", "DEFENDED", "RETEST_HELD", "RECLAIMED"))
     position = state.get("position") or {}
     locked = position.get("instrument_key") if position.get("expiry") == expiry else None
     contracts = [item for item in listed if item["strike"] in band or item["instrument_key"] == locked]
@@ -2037,6 +2402,7 @@ def option_snapshot(state, feed, expiry, listed, spot, slot, clock, errors):
         else ["OPTION_CHAIN", "OPTION_CHAIN", "FULL_MARKET_QUOTES"]
     )
     trace = []
+    partial = None
     deadline = min(slot + INTERVAL, spot.at + timedelta(seconds=Rules().fresh))
     request_budget = timedelta(seconds=7)
     while routes:
@@ -2066,6 +2432,8 @@ def option_snapshot(state, feed, expiry, listed, spot, slot, clock, errors):
             complete = [item for identity,item in leg.items()
                         if identity in candidates and item.oi is not None and midpoint(item) is not None]
             if not complete:
+                if partial is None or len(chain.legs) > len(partial["rows"]):
+                    partial = raw
                 raise ScannerError("NO_FRESH_EXECUTABLE_CANDIDATE_CHAIN_ROWS")
         except INPUT_ERRORS as exc:
             attempt["status"] = str(exc) if isinstance(exc, ScannerError) else type(exc).__name__
@@ -2092,7 +2460,7 @@ def option_snapshot(state, feed, expiry, listed, spot, slot, clock, errors):
                 raw = {**raw, "rows": [{**row, **extra.get(row["instrument_key"], {})} for row in rows]}
         return raw, trace
     errors["current_chain"] = trace[-1]["status"] if trace else "NO_CHAIN_TIME_BUDGET"
-    return None, trace
+    return partial, trace
 
 
 def sort_closed_candles(rows, cutoff):
@@ -2110,7 +2478,7 @@ def collect_snapshot(state, feed, opens, closes, dispatch, clock):
             "bars": pool.submit(optional_call, errors, "spot_candles", feed.candles),
             "directory": pool.submit(optional_call, errors, "contract_directory", feed.contracts, opens.date()),
             "initial": pool.submit(
-                optional_call, errors, "initial_quote", quote_snapshot, feed, [INDEX, VIX], clock
+                optional_call, errors, "initial_quote", quote_snapshot, feed, [INDEX], clock
             ),
         }
         if instrument:
@@ -2134,13 +2502,12 @@ def collect_snapshot(state, feed, opens, closes, dispatch, clock):
         "tier": FULL_TIER,
         "spot_minutes": captured["bars"] or [],
         "option_minutes": captured.get("option_minutes") or [],
-        "candidate_minutes": {},
         "opening_map": state.get("map"),
         "adapter_errors": errors,
     }
     initial = captured["initial"]
     if initial:
-        frame.update(spot=initial[0].get(INDEX), vix=initial[0].get(VIX), initial_received=iso(initial[1]))
+        frame.update(spot=initial[0].get(INDEX), initial_received=iso(initial[1]))
     directory = captured["directory"]
     if directory:
         expiry, listed = directory
@@ -2150,13 +2517,13 @@ def collect_snapshot(state, feed, opens, closes, dispatch, clock):
         ) else (None, [])
         calls = {row["strike"] for row in listed if row["side"] == "CE"}
         puts = {row["strike"] for row in listed if row["side"] == "PE"}
-        frame.update(chain=chain, listed_grid=sorted(calls & puts), chain_transport=trace)
+        frame.update(chain=chain, listed_expiry=expiry, listed_grid=sorted(calls & puts), chain_transport=trace)
         if chain and not any(
             row.get("greeks_at") and row.get("tick_size") for row in record_rows(chain).values()
         ):
             frame["tier"] = "receipt_chain_unverified_greek_or_tick"
     else:
-        chain, listed = None, []
+        chain = None
     frame["decision_at"] = iso(clock())
     post = captured.get("position_quote")
     if instrument:
@@ -2189,40 +2556,26 @@ def collect_snapshot(state, feed, opens, closes, dispatch, clock):
             "quote": q,
             "spot_quote": quotes.get(INDEX),
         }
-    keys = []
     if chain and initial and slot < min(closes, instant(opens.date(), 15, 0)):
-        spot = read_quote(initial[0].get(INDEX), "last_price", slot, clock())
-        if spot and frame["listed_grid"]:
-            keys = [
-                row["instrument_key"]
-                for side, leg in ((1, "CE"), (-1, "PE"))
-                for strikes in [strike_candidates(frame["listed_grid"], spot.price, side)]
-                for row in listed
-                if row["side"] == leg and row["strike"] in strikes
-            ]
-    band_keys = list(record_rows(chain)) if chain else []
-    watch = {
-        key: item
-        for key, item in (state.get("trial_quote_watch") or {}).items()
-        if item["source"] == feed.source and item["until"] >= iso(slot)
-    }
-    if keys or watch or band_keys:
-        refresh = optional_call(
-            errors, "refresh", quote_snapshot, feed, [INDEX, *dict.fromkeys([*keys, *band_keys, *watch])], clock
-        )
-        if refresh:
-            frame["refresh"] = {"received_at": iso(refresh[1]), "quotes": refresh[0]}
-            if watch:
-                frame["trial_quote_watch"] = watch
-    if keys and os.environ.get("NIFTY_V3_CAPTURE_CANDIDATE_CANDLES") == "1":
-        with ThreadPoolExecutor(max_workers=4) as workers:
-            data = workers.map(lambda key: optional_call(errors, "candles_" + key, feed.candles, key), keys)
-            for key, raw in zip(keys, data):
-                valid = optional_call(errors, "candidate_schema_" + key, clip_bars, raw or [], opens, slot)
-                frame["candidate_minutes"][key] = [b.serialize() for b in (valid or []) if b.volume > 0][-5:]
+        spot = fresh_read(initial[0].get(INDEX), "last_price", slot, clock(), Rules())
+        grid = frame["listed_grid"]
+        if spot and grid:
+            center = grid.index(nearest(grid, spot.price))
+            band = set(grid[max(0, center - 5):center + 6])
+            keys = {row["instrument_key"] for row in listed if row["strike"] in band}
+            refresh = optional_call(errors, "refresh", quote_snapshot, feed, [INDEX, *sorted(keys)], clock)
+            if refresh:
+                refreshed = fresh_read(refresh[0].get(INDEX), "last_price", slot, refresh[1], Rules())
+                if refreshed:
+                    desired = {(strike, leg) for side, leg in ((1, "CE"), (-1, "PE"))
+                               for strike in strike_candidates(grid, refreshed.price, side)}
+                    moved = {row["instrument_key"] for row in listed if (row["strike"], row["side"]) in desired}
+                    deadline = min(slot + INTERVAL, spot.at + timedelta(seconds=Rules().fresh))
+                    if moved - keys and clock() + timedelta(seconds=7) < deadline:
+                        refresh = optional_call(errors, "refresh_shifted_atm", quote_snapshot, feed,
+                                                [INDEX, *sorted(moved)], clock) or refresh
+                frame["refresh"] = {"received_at": iso(refresh[1]), "quotes": refresh[0]}
     frame["prior_session"] = warmup_for(state, feed, opens, errors)
-    if position:
-        frame["next_session"] = upcoming_session(state, feed, opens.date(), position.get("expiry"), errors)
     frame["collection_ms"] = round((perf_counter() - started) * 1000)
     return frame
 
@@ -2305,8 +2658,7 @@ def live(state, preopen, clock, mode):
     next_state, decision, audit, events = process_scan(
         frame,
         state,
-        ScanConfig(mode=mode, risk=LIVE_RISK, release=RELEASE_APPROVAL, forward_test=False),
-        MODEL,
+        ScanConfig(mode=mode),
     )
     state.clear()
     state.update(next_state)
@@ -2379,10 +2731,10 @@ def record_forward_fill(state, position_id, premium, now):
     if not p.get("reported_fill_at"):
         p.update(entry_estimate=price, reported_fill_at=iso(now), entry_evidence="OPERATOR_REPORTED_FILL")
         p["initial_premium_stop"] = premium_stop_reference(price, distance)
-        if not p.get("target1_hit"):
-            p["premium_stop"] = p["initial_premium_stop"]
-        else:
-            p["premium_stop"] = max(p["premium_stop"],p["initial_premium_stop"])
+        previous = p["premium_stop"]
+        p["premium_stop"] = max(previous, p["initial_premium_stop"])
+        if p["premium_stop"] > previous:
+            p["premium_stop_at"] = iso(now)
     return {
         "decision": "FORWARD_TEST_FILL_RECORDED",
         "position_id": position_id,
@@ -2422,11 +2774,17 @@ def run_cli(args):
         result = record_forward_fill(state, args.record_fill, args.fill_premium, now)
     elif args.reconcile_flat:
         p = state.get("position")
-        if not p or p["id"] != args.reconcile_flat or os.environ.get("MANUAL_FLAT_CONFIRMED") != "1":
+        position_id = args.reconcile_flat
+        unresolved = [event for event in state["outbox"] if event["position"]["id"] == position_id
+                      and event.get("status") in ("PENDING", "CLAIMED", "DELIVERY_UNCERTAIN")]
+        matches = p["id"] == position_id if p else bool(unresolved)
+        if not matches or os.environ.get("MANUAL_FLAT_CONFIRMED") != "1":
             raise ScannerError("VERIFIED_POSITION_AND_FLAT_CONFIRMATION_REQUIRED")
+        for event in unresolved:
+            event.update(status="EXPIRED", expired_at=iso(now), smtp_stage="OPERATOR_CONFIRMED_FLAT")
         state.update(position=None, last_exit_at=iso(now))
         state.pop("migration_blocker", None)
-        result = {"decision": "OPERATOR_RECONCILED_FLAT", "position_id": p["id"]}
+        result = {"decision": "OPERATOR_RECONCILED_FLAT", "position_id": position_id}
     elif args.requeue_alert:
         target = next((row for row in state["outbox"] if row["id"] == args.requeue_alert), None)
         if (
