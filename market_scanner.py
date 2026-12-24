@@ -25,7 +25,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-VERSION = "3.2.0-rc1"
+VERSION = "3.3.0-rc1"
 STATE_SCHEMA = "145.0.0"
 IST = timezone(timedelta(hours=5, minutes=30))
 MINUTE = timedelta(minutes=1)
@@ -674,89 +674,20 @@ def stage_alerts(state: dict, token: str, now: datetime, arm: bool) -> int:
 
 def delivery_message(item: dict, sender: str, recipient: str) -> EmailMessage:
     p = item["position"]
-    if p.get("forward_test"):
-        return forward_test_message(item, sender, recipient)
     fields = (
-        ("Spot at entry", "entry_spot"),
-        ("Entry ask", "entry_ask"),
-        ("Spot stop", "stop"),
-        ("Premium stop", "premium_stop"),
-        ("Spot T1", "target"),
-        ("Spot T2", "target2"),
+        ("Spot at entry", "entry_spot"), ("Entry ask", "entry_ask"),
+        ("Spot stop", "stop"), ("Premium stop", "premium_stop"),
+        ("Spot T1", "target"), ("Spot T2", "target2"), ("Premium T1/T2", "premium_targets"),
         ("Net reward to risk", "reward_risk"),
-        ("India VIX", "vix"),
-        ("Option IV", "iv"),
-        ("Remaining fraction", "fraction"),
+        ("India VIX", "vix"), ("Option IV", "iv"), ("Remaining fraction", "fraction"),
     )
     lines = [item["kind"], item["reason"], f"Position {p['id']}", f"Expiry {p.get('expiry', 'unavailable')}"]
     lines.extend(f"{label} {p[field]}" for label, field in fields if field in p)
-    lines.extend(
-        f"{name} {item[name]}"
-        for name in (
-            "observed_at",
-            "quote_at",
-            "detected_at",
-            "spot",
-            "premium",
-            "execution",
-            "observed_net",
-            "premium_target_reached",
-            "old_stop",
-            "new_stop",
-            "cause",
-            "ambiguity",
-        )
-        if name in item
-    )
+    lines.extend(f"{name} {item[name]}" for name in ("observed_at", "spot", "premium", "old_stop", "new_stop", "exit_fraction") if name in item)
     message = EmailMessage()
     message["From"], message["To"] = sender, recipient
     message["Message-ID"] = f"<{item['id']}@{sender.rsplit('@', 1)[-1]}>"
     message["Subject"] = f"NIFTY {p['strike']:g} {p['instrument_type']} {item['kind']}"
-    message.set_content("\n".join(lines))
-    return message
-
-
-def forward_test_message(item, sender, recipient):
-    p = item["position"]
-    kind = "SL" if item["kind"] == "SL/EXIT" else item["kind"]
-    strategy = f"NIFTY {p['strike']:g} {p['instrument_type']} | {p['expiry']}"
-    lines = [f"{kind} | {strategy}", "Manual scanner reference; no broker fill assumed", f"Position ID {p['id']}"]
-    if kind == "ENTRY":
-        lines.extend(
-            (
-                f"Reference entry ask {p['entry_ask']:.2f}",
-                f"Reference premium SL {p['premium_stop']:.2f}. Set your actual SL 12 points below your buy fill.",
-                f"Underlying protection {p['stop']:g} (two completed closes beyond it)",
-                f"Spot at entry {p.get('entry_spot', 'unavailable')}",
-                f"Indicative premium T1/T2 {p.get('premium_targets', 'unavailable')} (projection, not fill)",
-                f"Setup {p.get('pattern', item['reason'])}",
-                f"T1 NIFTY reference {p['target']:g}. On the T1 bid alert, close 50% and raise the remaining SL to the planned T1 premium.",
-                f"T2 NIFTY reference {p['target2']:g}. The second objective may extend while the runner is active.",
-            )
-        )
-    elif kind == "T1":
-        lines.extend(
-            (
-                "Close 50% of the original position.",
-                f"T1 option premium reference {item['t1_premium_reference']:.2f} ({item['t1_premium_basis']})",
-                f"New premium SL for the remainder {p['premium_stop']:.2f}",
-            )
-        )
-    else:
-        lines.extend(("Close the remaining position.", f"Trigger {item['reason']}"))
-        if item.get("exit_premium_reference") is not None:
-            lines.append(
-                f"Exit premium reference {item['exit_premium_reference']:.2f} ({item['exit_premium_basis']})"
-            )
-        if item.get("reference_result_points") is not None:
-            lines.append(
-                f"Reference result per original premium unit {item['reference_result_points']:+.2f} points"
-            )
-    lines.extend((f"Observed at {item['observed_at']}", "Position size and fills are managed manually."))
-    message = EmailMessage()
-    message["From"], message["To"] = sender, recipient
-    message["Message-ID"] = f"<{item['id']}@{sender.rsplit('@', 1)[-1]}>"
-    message["Subject"] = f"[NIFTY Manual Scanner] {kind} | {strategy}"
     message.set_content("\n".join(lines))
     return message
 
@@ -1372,7 +1303,7 @@ def minute_setups(bars, levels, structure, a, m, a10):
             pattern = "OPENING_EXPANSION" if len(bars) < 5 else "RANGE_BREAKOUT"
             anchor = side * min(boundary, -directional_extent(last, -side), -directional_extent(bars[-2], -side))
             score = 1.20 + .23 * accepted + .15 * directional_pause + .08 * (boundary >= edge)
-            setups.append((side, pattern, anchor, side * boundary, bars[-2], score, source))
+            setups.append((side, pattern, anchor, side * boundary, bars[-2], score, source, side * boundary, False, False))
         for level, role, source in levels:
             if role not in (0, side):
                 continue
@@ -1407,15 +1338,16 @@ def minute_setups(bars, levels, structure, a, m, a10):
                      + .12 * (protected == side) + .08 * min(advance / a, 1.0)
                      + .08 * source.startswith("OI"))
             anchor = side * min(side * level, -directional_extent(test, -side))
-            setups.append((side, pattern, anchor, bars[-2].close, test, score, source))
+            setups.append((side, pattern, anchor, bars[-2].close, test, score, source, level, repeated, sweep))
     selected = {}
-    for side, pattern, anchor, trigger, test, score, source in setups:
+    for side, pattern, anchor, trigger, test, score, source, level, repeated, sweep in setups:
         episode = f"{side}:{iso(test.start)}"
-        row = dict(id=fingerprint(episode, pattern, iso(last.start))[:20], episode=episode, side=side,
+        row = dict(id=fingerprint(episode, pattern, level, iso(last.start))[:20], episode=episode, side=side,
                    pattern=pattern, anchor=anchor, trigger_level=trigger, test_at=iso(test.start + MINUTE),
-                   trigger_at=iso(last.start + MINUTE), score=score, source=source, a=a, a10=a10)
-        if episode not in selected or score > selected[episode]["score"]:
-            selected[episode] = row
+                   trigger_at=iso(last.start + MINUTE), score=score, source=source, a=a, a10=a10, level=level, repeated=repeated, sweep=sweep)
+        key = (episode, pattern, round(level, 2))
+        if key not in selected or score > selected[key]["score"]:
+            selected[key] = row
     return list(selected.values())
 
 
@@ -1454,17 +1386,204 @@ def protected_oi_migration(structure, book, bars, scale):
             structure["boundary"] = boundary
 
 
+REVERSAL_PATTERNS = frozenset(("LOCAL_REVERSAL", "FAILED_BREAKOUT", "RANGE_EDGE"))
+BREAK_PATTERNS = frozenset(("OPENING_EXPANSION", "RANGE_BREAKOUT"))
+
+
+def accepted_break(bars, level, side, a):
+    """Two actual, contiguous completed closes; wick or live quote alone is not acceptance."""
+    if len(bars) < 2 or gaps_at(bars[-2:]):
+        return False
+    distance = [side * (bar.close - level) for bar in bars[-2:]]
+    return min(distance) > .10 * level_zone(a) and distance[-1] > .30 * level_zone(a)
+
+
+def repeated_defence(bars, side, level, a, m):
+    """Distinct visits separated by a meaningful move away, followed by a fresh rejection."""
+    # The owner-defined 10–20 point OI zone is a tolerance, not a requirement
+    # that spot trade exactly at the strike. Use the wider end when volatile.
+    width=min(20.0,max(15.0,.75*a))
+    tail=bars[-40:]
+    if len(tail)<5:
+        return None
+    def extreme(bar):
+        return side*(bar.low if side==1 else bar.high)
+    tests=[i for i,b in enumerate(tail)
+           if -width<=extreme(b)-side*level<=width and side*(b.close-level)>=-.25*width]
+    for j in reversed(tests):
+        if len(tail)-j>6:break
+        test=tail[j]
+        for i in reversed(tests):
+            if i>j-2:continue
+            # A genuine separate visit must have a rebound between the two lows/highs.
+            rebound=max(side*b.close for b in tail[i+1:j])-max(extreme(tail[i]),extreme(test))
+            if rebound<max(.30*a,.50*m):continue
+            if any(side*(b.close-level)<-.40*width for b in tail[j:]):continue
+            last=tail[-1]
+            if side*(last.close-level)<.20*width:continue
+            if side*last.close-extreme(test)<max(.25*a,.55*m):continue
+            if side*(last.close-tail[-2].close)<-.12*m:continue
+            return tail[i],test
+    return None
+
+
+def oi_role(item):
+    current = {leg: value["oi"] for leg, value in (item.get("interest") or {}).items()}
+    # Price acceptance can change the role of a previously defended OI zone.
+    return item.get("accepted") or preferred_role(current or item.get("opened") or {})
+
+
+def oi_reaction_setups(bars, book, price, a, m, a10):
+    """Detect defended OI zones directly, rather than relying on generic swing scoring."""
+    out = []
+    for item in book.values():
+        level, side = item["level"], oi_role(item)
+        if not side:
+            continue
+        pair = repeated_defence(bars, side, level, a, m)
+        if pair is None:
+            continue
+        first, test = pair
+        last = bars[-1]
+        anchor = side * min(-directional_extent(test, -side), -directional_extent(first, -side))
+        if side * (last.close - anchor) > 1.45*a:
+            continue
+        pattern = "CONTINUATION" if price["protected"] == side else "LOCAL_REVERSAL" if price["protected"] else "RANGE_EDGE"
+        episode = f"{side}:{iso(test.start)}"
+        out.append(dict(id=fingerprint(episode, level, iso(last.start))[:20], episode=episode,
+                        side=side, pattern=pattern, anchor=anchor, level=level,
+                        trigger_level=last.close, test_at=iso(test.start+MINUTE),
+                        trigger_at=iso(last.start+MINUTE), score=1.45, source="OI_DEFENDED",
+                        a=a, a10=a10, repeated=True, sweep=False))
+    return out
+
+
+def structure_evidence(setup, bars, book, price, spot):
+    """Structural eligibility is independent of premium rank or retrospective outcome."""
+    side, a, level = setup["side"], setup["a"], setup.get("level",setup["trigger_level"])
+    width = level_zone(a)
+    if len(bars) < 3 or gaps_at(bars[-3:]):
+        return None, "INSUFFICIENT_CONTIGUOUS_CANDLES"
+    if side * (spot - setup["trigger_level"]) < -.14*a or side * (spot - setup["trigger_level"]) > 1.15*a:
+        return None, "STALE_OR_EXTENDED_TRIGGER"
+    if side * (spot - setup["anchor"]) < .14*a:
+        return None, "ANCHOR_INVALIDATED"
+    if side * (bars[-1].close-setup["trigger_level"]) < -.14*a:
+        return None, "LATEST_CLOSED_CANDLE_INVALIDATED"
+    pattern = setup["pattern"]
+    protected = price["protected"]
+    for item in book.values():
+        wall=item["level"]
+        distance=side*(wall-spot)
+        if (oi_role(item)==-side and 0<=distance<=width
+                and not accepted_break(bars,wall,side,a)):
+            return None,"INSIDE_NEXT_OPPOSING_OI_ZONE"
+
+    near = [item for item in book.values() if abs(item["level"]-level) <= width]
+    if pattern in BREAK_PATTERNS:
+        if not accepted_break(bars, level, side, a):
+            return None, "BREAK_NOT_ACCEPTED"
+        # A break through a nearby OI barrier needs acceptance of that level too.
+        for item in near:
+            if oi_role(item) == -side and not accepted_break(bars, item["level"], side, a):
+                return None, "OI_WALL_NOT_ACCEPTED"
+        # A countertrend breakout must clear the protected boundary or a genuine local range.
+        boundary = price.get("protected_level")
+        if protected == -side and boundary is not None and not accepted_break(bars, boundary, side, a):
+            return None, "COUNTERTREND_BREAK_UNCONFIRMED"
+        return {"kind":"ACCEPTED_BREAK","level":level,"oi_levels":[x["level"] for x in near]}, None
+    if pattern == "CONTINUATION" and (protected != side or price["regime"] == ("BEARISH" if side==1 else "BULLISH")):
+        return None, "STALE_CONTINUATION_DIRECTION"
+    defended = [i for i in near if oi_role(i)==side and repeated_defence(bars,side,i["level"],a,max(1,a/2))]
+    repeated = repeated_defence(bars,side,level,a,max(1,a/2))
+    if pattern in REVERSAL_PATTERNS:
+        if not defended:
+            return None, "REVERSAL_WITHOUT_DOUBLE_OI_DEFENCE"
+        # Do not buy a range-edge bounce directly into a still-defended opposing wall.
+        for item in book.values():
+            if oi_role(item) == -side and abs(item["level"]-spot) <= width and not accepted_break(bars,item["level"],side,a):
+                return None, "REVERSAL_AT_OPPOSING_OI_WALL"
+        if price.get("boxed") and not repeated and setup["source"] != "OI_DEFENDED":
+            return None, "BOXED_RANGE_NO_FRESH_DEFENCE"
+        return {"kind":"DOUBLE_OI_DEFENCE","level":level,"oi_levels":[i["level"] for i in defended]}, None
+    if pattern == "CONTINUATION":
+        if price.get("boxed") or price["regime"]=="SIDEWAYS":
+            if not defended:
+                return None, "SIDEWAYS_CONTINUATION_UNCONFIRMED"
+        confirmed = [i for i in near if oi_role(i)==side and
+                     (i.get("accepted")==side or i.get("interaction") in ("DEFENDED","RETEST_HELD"))]
+        if not confirmed and not repeated:
+            return None, "PULLBACK_WITHOUT_STRUCTURAL_DEFENCE"
+        return {"kind":"PROTECTED_RETEST","level":level,"oi_levels":[i["level"] for i in confirmed]}, None
+    return None, "UNRECOGNIZED_PATTERN"
+
+
 def select_price(price, spot):
-    """Invalidate or retain already observed triggers at a newer quote."""
     opportunities = [row for row in price["triggers"]
-                     if -.14 * row["a"] <= row["side"] * (spot - row["trigger_level"]) <= 1.15 * row["a"]
-                     and row["side"] * (spot - row["anchor"]) >= .14 * row["a"]]
-    opportunities.sort(key=lambda row: (row["score"], row["trigger_at"]), reverse=True)
+                     if -.14*row["a"] <= row["side"]*(spot-row["trigger_level"]) <= 1.15*row["a"]
+                     and row["side"]*(spot-row["anchor"]) >= .14*row["a"]]
+    opportunities.sort(key=lambda r:(r["trigger_at"],r["score"]),reverse=True)
     local = opportunities[0]["side"] if opportunities else 0
-    if opportunities and any(row["side"] != local and opportunities[0]["score"] - row["score"] < .12
-                             for row in opportunities):
-        local = 0
-    return {**price, "spot": spot, "opportunities": opportunities[:6], "local_direction": local}
+    # No ranking tie-break when both directions have genuinely current structural evidence.
+    if any(row["side"] != local for row in opportunities):
+        local=0
+    return {**price,"spot":spot,"opportunities":opportunities[:6],"local_direction":local}
+
+
+def filter_structure(price, bars, book, spot):
+    qualified, rejected = {}, []
+    for setup in price["triggers"]:
+        evidence, why=structure_evidence(setup,bars,book,price,spot)
+        if why:
+            rejected.append({"id":setup["id"],"pattern":setup["pattern"],"side":setup["side"],"level":setup.get("level"),"reason":why})
+            continue
+        row={**setup,"structure_evidence":evidence}
+        key=(row["episode"],row["pattern"],round(row.get("level",row["trigger_level"]),2))
+        previous=qualified.get(key)
+        if previous is None or (row["trigger_at"],row["score"])>(previous["trigger_at"],previous["score"]):
+            qualified[key]=row
+    return select_price({**price,"triggers":list(qualified.values()),"structure_rejections":rejected},spot)
+
+
+def independent_episode(last, setup, bars):
+    if last.get("side") != setup["side"] or last.get("anchor") is None:
+        return True
+    side, a = setup["side"], setup["a"]
+    level=setup.get("level",setup["anchor"])
+    old=last.get("level") if last.get("level") is not None else last["anchor"]
+    if abs(level-old)>level_zone(a):
+        return True
+    # A second same-level entry requires a new accepted structural break or two independent
+    # visits after the exit. Merely advancing beyond an old anchor does not re-arm a setup.
+    since=timestamp(last["closed_at"])
+    after=[b for b in bars if b.start>=since]
+    if setup["pattern"] in BREAK_PATTERNS and last.get("trigger") is not None:
+        return (side*(setup["trigger_level"]-last["trigger"])>level_zone(a)
+                and accepted_break(after,level,side,a))
+    return repeated_defence(after,side,level,a,max(1,a/2)) is not None
+
+
+def directional_flow(book, raw, spot, side, strike_step):
+    """Cross-strike same-route paired observations; OI does not identify buyers by itself."""
+    leg, opposite=("CE","PE") if side==1 else ("PE","CE")
+    samples=[]
+    observed=iso(capture_time(raw))
+    for item in book.values():
+        if item.get("last_observed")!=observed or abs(item["level"]-spot)>1.5*strike_step:
+            continue
+        pair=item.get("interest") or {}
+        own, other=(pair.get(l,{}).get("flow") for l in (leg,opposite))
+        if not own or not other:
+            continue
+        samples.append((own,other))
+    diff=[o["mid_change"]-x["mid_change"] for o,x in samples]
+    aligned=bool(samples and median(diff)>0 and median([o["mid_change"] for o,x in samples])>0
+                 and median([x["mid_change"] for o,x in samples])<0)
+    # Require evidence across the ladder, not a tiny percentage on the chosen contract.
+    # Long buildup or opposing writing corroborates a reversal; covering alone does not.
+    confirming=sum(o["classification"]=="LONG_BUILDUP" or x["classification"]=="WRITING" for o,x in samples)
+    return {"aligned":aligned,"reversal_confirmed":aligned and confirming>=max(1,(len(samples)+1)//2),
+            "pairs":len(samples),"confirming_pairs":confirming,"median_relative_premium":median(diff) if diff else None}
 
 
 def discover_structure(snapshot, memory, book, opening):
@@ -1653,8 +1772,10 @@ def qualify_strike(snapshot, rules, setup, geometry, option, raw, meta, prior, p
     previous_spot = optional(prior.get("spot_value"), minimum=.01)
     move = side * (spot.price - previous_spot) if previous_spot is not None else None
     response = participation["mid_change"]
-    if move is not None and move >= .35 * setup["a"] and response < -max(spread, .20 * move):
-        return rejected("CONTRADICTORY_PREMIUM_RESPONSE", participation=participation)
+    if response <= max(spread * .5, .01):
+        return rejected("NO_POSITIVE_DIRECTIONAL_PREMIUM_RESPONSE", participation=participation)
+    if participation["classification"] not in ("LONG_BUILDUP", "COVERING"):
+        return rejected("NO_DIRECTIONAL_CONTRACT_PARTICIPATION", participation=participation)
     greek_at = meta.get("greeks_at") or meta.get("greeks_received_at") or raw["received_at"]
     try:
         greek = fresh_greeks(meta, slot, rt) and max(slot, rt - timedelta(seconds=rules.fresh)) <= timestamp(greek_at) <= rt
@@ -1683,6 +1804,8 @@ def qualify_strike(snapshot, rules, setup, geometry, option, raw, meta, prior, p
     if not ask.price < targets[0] < targets[1]:
         return rejected("NO_POSITIVE_PROJECTED_PREMIUM_ROOM", participation=participation)
     gains = [(target - ask.price) / STOP_POINTS for target in targets]
+    if geometry["structural_risk"] > t2 and setup["pattern"] in REVERSAL_PATTERNS:
+        return rejected("REVERSAL_ALREADY_EXTENDED", participation=participation)
     oi_change = participation["oi_change_pct"]
     # Buildup and covering have different OI signs, but both can accompany rising premiums.
     response_quality = math.tanh(response / max(STOP_POINTS, spread))
@@ -1732,7 +1855,7 @@ def evaluate_entries(snapshot, state, config, price):
     latest = fresh_read(quotes.get(INDEX), "last_price", slot, rt, rules)
     if not latest or latest.at < spot.at or abs((latest.at - capture_time(raw)).total_seconds()) > rules.fresh:
         return {**base, "decision": "REFRESH_SPOT_STALE"}
-    refreshed = select_price(price, latest.price)
+    refreshed = filter_structure(price, snapshot["bars"], state.get("oi_levels", {}), latest.price)
     side = refreshed["local_direction"]
     if not refreshed["opportunities"]:
         return {**base, "decision": "REFRESH_PRICE_INVALIDATED"}
@@ -1768,13 +1891,17 @@ def evaluate_entries(snapshot, state, config, price):
                 (state.get("last_exit_at") and since_exit <= state["last_exit_at"])):
             base["candidates"].append(dict(setup_id=setup["id"], reason="FRESH_INDEPENDENT_SETUP_REQUIRED"))
             continue
-        if last.get("side") == side and last.get("anchor") is not None and abs(
-                setup["anchor"] - last["anchor"]) < level_zone(setup["a"]):
-            closes = [bar.close for bar in snapshot["bars"] if bar.start >= timestamp(last["closed_at"])]
-            if not closes or max(side * (close - last["anchor"]) for close in closes) < .9 * setup["a"]:
-                base["candidates"].append(dict(setup_id=setup["id"], reason="SAME_ZONE_NO_NEW_EXCURSION"))
-                continue
+        if not independent_episode(last, setup, snapshot["bars"]):
+            base["candidates"].append(dict(setup_id=setup["id"], reason="SAME_ZONE_NO_NEW_STRUCTURE"))
+            continue
         geometry = price_geometry(snapshot["bars"], levels, setup, latest.price)
+        flow = directional_flow(book, raw, latest.price, side, strike_step)
+        if not flow["aligned"]:
+            base["candidates"].append(dict(setup_id=setup["id"], reason="NO_ALIGNED_PAIRED_OI_FLOW", flow=flow))
+            continue
+        if setup["pattern"] in REVERSAL_PATTERNS and not flow["reversal_confirmed"]:
+            base["candidates"].append(dict(setup_id=setup["id"], reason="REVERSAL_WITHOUT_FRESH_DIRECTIONAL_OI", flow=flow))
+            continue
         for strike in strikes:
             option = chain.legs.get((strike, leg))
             key = option.key if option else None
@@ -1782,12 +1909,9 @@ def evaluate_entries(snapshot, state, config, price):
                                     prior, previous.get(key), quotes, latest, rt)
             row = dict(setup_id=setup["id"], pattern=setup["pattern"], side=side, strike=strike,
                        spot=latest.price, refresh_at=iso(rt), geometry=geometry, trigger_at=setup["trigger_at"],
-                       **result)
+                       flow=flow, **result)
             base["candidates"].append(row)
             if result["reason"] == "QUALIFIED":
-                opposing = base["paired_premium_response"]
-                if price.get("boxed") and opposing is not None and result["participation"]["mid_change"] < 0:
-                    row["score"] -= .18 * math.tanh(max(0, opposing) / STOP_POINTS)
                 ranked.append({**row, "setup": setup})
     if not ranked:
         return {**base, "decision": "NO_EXECUTABLE_STRIKE"}
@@ -1809,7 +1933,8 @@ def open_position(row, snapshot, config):
                 target_basis=p["target_basis"],risk_policy={"basis":"OWNER_APPROVED_MANUAL","partial":"HALF_MANUAL",
                                                             "premium_stop_points":STOP_POINTS},
                 reward_risk=p["rr"],fraction=1.0,lot_size=c["lot"],a=s["a"],protection=s["anchor"],
-                partial="HALF_MANUAL",iv=c["iv"],trigger=s["trigger_level"],pattern=s["pattern"])
+                partial="HALF_MANUAL",iv=c["iv"],trigger=s["trigger_level"],pattern=s["pattern"],
+                setup_level=s.get("level"), setup_evidence=s.get("structure_evidence"))
 
 
 def close_position(snapshot,state,p,events,observed,reason,bid=None,spot=None,ambiguity=None):
@@ -1829,7 +1954,7 @@ def close_position(snapshot,state,p,events,observed,reason,bid=None,spot=None,am
                    quote_at=iso(observed) if bid is not None and reason != "SESSION_EXIT" else p.get("last_quote_at"))
     state.update(last_exit_slot=iso(snapshot["scan"]),last_exit_at=iso(observed),
                  last_closed_setup={"side":p["side"],"anchor":p.get("protection",p["stop"]),
-                                    "closed_at":iso(observed),"reason":reason})
+                                    "closed_at":iso(observed),"reason":reason,"level":p.get("setup_level"),"trigger":p.get("trigger"),"pattern":p.get("pattern")})
     if p["status"]=="EXITED":state["position"]=None
     return dict(action=p["status"],reason=reason,premium=bid,ambiguity=ambiguity)
 
@@ -2064,6 +2189,17 @@ def process_scan(raw_snapshot, prior_state, config=ScanConfig()):
         at_spot = tick.price if tick else price["last_close"]
         if at_spot is not None:
             observe_oi(book, pairs, capture_time(raw), at_spot)
+    # Fresh OI is observed after the historical minute walk. Use it only at this decision,
+    # never as if it were available at a preceding candle.
+    if not price["gap"] and snapshot["bars"] and not duplicate:
+        bars = snapshot["bars"]
+        tail = bars[max(gaps_at(bars), len(bars)-90):]
+        if len(tail) >= 3:
+            a, m, a10 = scales(tail, snapshot["warmup"], snapshot["open"])
+            price["levels"] = structural_levels(tail, snapshot["warmup"], snapshot["open"], opening) + oi_structure(book)
+            price["triggers"].extend(minute_setups(tail, price["levels"], state["structure_memory"]["structure"], a, m, a10))
+            price["triggers"].extend(oi_reaction_setups(tail, book, price, a, m, a10))
+            price = filter_structure(price, tail, book, tick.price if tick else bars[-1].close)
     state["price"] = {"protected": price["protected"], "regime": price["regime"]}
     active = state.get("position")
     if active and config.mode == "live":
