@@ -1,0 +1,48 @@
+Python 3.11.18
+Python compilation passed for the scanner and both verification scripts.
+Scanner CLI version returned 5.2.0-rc1.
+Git diff whitespace check passed.
+
+test_historical_entry_through_live_cli_and_durable_mocked_smtp (__main__.IntegrationTests.test_historical_entry_through_live_cli_and_durable_mocked_smtp) ... ok
+test_release_workflow_only_changes_local_version_guard (__main__.IntegrationTests.test_release_workflow_only_changes_local_version_guard) ... ok
+test_state_migration_keeps_original_risk (__main__.IntegrationTests.test_state_migration_keeps_original_risk) ... ok
+test_upstox_full_market_quote_fallback (__main__.IntegrationTests.test_upstox_full_market_quote_fallback) ... ok
+test_expiry_reserve_and_explicit_greek_units (__main__.ParticipationTests.test_expiry_reserve_and_explicit_greek_units) ... ok
+test_genuine_recovery_is_eligible (__main__.ParticipationTests.test_genuine_recovery_is_eligible) ... ok
+test_roll_stops_at_route_or_contract_identity_change (__main__.ParticipationTests.test_roll_stops_at_route_or_contract_identity_change) ... ok
+test_rolling_windows_and_persistent_writing (__main__.ParticipationTests.test_rolling_windows_and_persistent_writing) ... ok
+test_unknown_theta_uses_favourable_bid_erosion_only (__main__.ParticipationTests.test_unknown_theta_uses_favourable_bid_erosion_only) ... ok
+test_executed_bid_t1_then_t2_and_half_exit (__main__.RunnerTests.test_executed_bid_t1_then_t2_and_half_exit) ... ok
+test_prior_verified_evidence_and_non_retroactive_pending (__main__.RunnerTests.test_prior_verified_evidence_and_non_retroactive_pending) ... ok
+test_spot_touch_without_premium_and_existing_stop_binds (__main__.RunnerTests.test_spot_touch_without_premium_and_existing_stop_binds) ... ok
+test_t2_extension_requires_causal_support_and_intervening_barrier (__main__.RunnerTests.test_t2_extension_requires_causal_support_and_intervening_barrier) ... ok
+test_current_oi_accepts_a_test_only_at_current_receipt (__main__.StructureTests.test_current_oi_accepts_a_test_only_at_current_receipt) ... ok
+test_future_candles_and_duplicate_dispatch (__main__.StructureTests.test_future_candles_and_duplicate_dispatch) ... ok
+test_preserved_anchored_family (__main__.StructureTests.test_preserved_anchored_family) ... ok
+test_provisional_failed_break_and_accepted_retest (__main__.StructureTests.test_provisional_failed_break_and_accepted_retest) ... ok
+test_remote_closes_cannot_flip_untouched_level (__main__.StructureTests.test_remote_closes_cannot_flip_untouched_level) ... ok
+test_unverified_map_still_seeds_prior_price_range (__main__.StructureTests.test_unverified_map_still_seeds_prior_price_range) ... ok
+
+----------------------------------------------------------------------
+Ran 19 tests in 0.789s
+
+OK
+{"version": "5.2.0-rc1", "entry_mode": "APPROVED_LIVE", "mode": "live", "at": "2026-12-29T09:18:49.584423+05:30", "decision": "ENTRY"}
+{"decision": "DELIVERY_ARMED", "count": 1}
+
+Paired replay
+03 [('5.1.0-rc1', 120, 0, 0, 0), ('5.2.0-rc1', 120, 0, 0, 0)]
+04 [('5.1.0-rc1', 120, 0, 0, 0), ('5.2.0-rc1', 120, 0, 0, 0)]
+11 [('5.1.0-rc1', 120, 0, 0, 0), ('5.2.0-rc1', 120, 0, 0, 0)]
+15 [('5.1.0-rc1', 120, 0, 0, 0), ('5.2.0-rc1', 120, 0, 0, 0)]
+17 [('5.1.0-rc1', 120, 1, 1, 0), ('5.2.0-rc1', 120, 4, 1, 0)]
+18 [('5.1.0-rc1', 119, 1, 0, 0), ('5.2.0-rc1', 119, 3, 0, 0)]
+21 [('5.1.0-rc1', 114, 4, 2, 0), ('5.2.0-rc1', 114, 5, 2, 0)]
+22 [('5.1.0-rc1', 122, 1, 0, 0), ('5.2.0-rc1', 122, 1, 0, 0)]
+23 [('5.1.0-rc1', 121, 7, 7, 5), ('5.2.0-rc1', 121, 5, 3, 0)]
+24 [('5.1.0-rc1', 121, 5, 5, 2), ('5.2.0-rc1', 121, 6, 3, 3)]
+28 [('5.1.0-rc1', 121, 7, 3, 3), ('5.2.0-rc1', 121, 7, 4, 3)]
+29 [('5.1.0-rc1', 121, 6, 2, 1), ('5.2.0-rc1', 121, 5, 4, 2)]
+
+Standalone December 29 CLI replay
+{"counts": {"AWAIT_STRUCTURAL_ACCEPTANCE": 2, "CONTAINED_PAUSE": 4, "COUNTERMOVE_INSIDE_RETAINED_CORRIDOR": 4, "DUPLICATE_SCAN": 4, "ENTRY": 5, "FAILED_BREAK_ON_QUOTE": 1, "INDEPENDENT_TEST_REQUIRED": 4, "INTACT_NEAR_WALL": 1, "MEASURED_ROUTE_CONSUMED": 1, "MISSING_LATEST_CLOSED_MINUTE": 1, "MISSING_PREVIOUS_COMPARABLE_CHAIN": 8, "NO_EXECUTABLE_STRIKE": 2, "NO_LOCAL_TRIGGER": 37, "NO_PAIRED_PARTICIPATION": 1, "NO_WALL_REACTION_OR_RELEASE": 1, "POSITION_OR_OUTBOX_UNRESOLVED": 8, "PREPARED_WALL_TEST": 22, "RELEASE_ALREADY_TRAVELLED": 1, "RETEST_ALREADY_EXTENDED": 2, "SAME_CORRIDOR_LEG": 4, "STALE_DISPATCH_OR_ENTRY_CUTOFF": 6, "TESTING_OPPOSING_OI": 1, "UNCONFIRMED_RANGE_RELEASE": 1}, "file": "audit/market_scan_v2_live_2026-12-29.jsonl", "observations": 121}
