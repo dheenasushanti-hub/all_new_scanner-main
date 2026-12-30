@@ -25,7 +25,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-VERSION = "5.2.0-rc1"
+VERSION = "5.3.0"
 STATE_SCHEMA = "145.0.0"
 IST = timezone(timedelta(hours=5, minutes=30))
 MINUTE = timedelta(minutes=1)
@@ -1024,6 +1024,17 @@ def strike_candidates(grid, spot, side):
     return [atm - side * n * step for n in (1, 2) if step and atm - side * n * step in grid]
 
 
+def anchored_strike_pairs(state, expiry):
+    """Keep both prepared strike families in the collection and comparison window."""
+    memory = state.get("structure_memory") or {}
+    return {
+        (strike, leg_for(setup["side"]))
+        for name in ("setup", "reversal_watch")
+        if (setup := memory.get(name)) and setup.get("expiry") == expiry
+        for strike in setup.get("strikes", [])
+    }
+
+
 def premium_stop_reference(premium, points):
     return round(number(premium, minimum=0.01) - points, 8)
 
@@ -1754,6 +1765,41 @@ def assess_corridor(bars, price, side, flow, spot):
         and (twice or stair) and (recovered or quote_retest)
         and progress > noise and live > extreme + noise
     )
+    # A defended edge can turn before the far side of the range breaks.
+    # Require a second, improving test or an impulsive staircase off the wall.
+    press_against_wall = opposing_level is not None and 0 < opposing_level - live < noise
+    edge_response = bool(
+        material and from_edge and strong_flow and live > level + 0.25 * noise
+        and (recovered or live > level + noise and live >= local_break - 0.15 * noise) and live >= close - 0.5 * noise
+        and (higher and (live > close or recovered and reclaimed) and speed >= 0
+             or opposed and not twice and stair and recovered and speed > noise and transfer)
+        and outer and not sweep and not press_against_wall and (not released or reclaimed or opposed)
+        and (not opposed or higher and released and penetration > noise
+             or not twice and recovered and transfer and speed > noise)
+    )
+    early_turn = (
+        opposed and outer and material and from_edge and higher and not sweep
+        and strong_flow and flow["advancing"] and flow["sustained"]
+        and live - close >= noise and live > local_break and live > level + noise
+        and not press_against_wall and not released and speed < 0
+    )
+    # Record a developing turn when the quote leads the candles.
+    # Require independent acceptance before trading against the swing.
+    turning_release = (
+        opposed and from_edge and material and outer and twice and stair and recovered
+        and released and live >= breakout + noise and speed > noise and strong_flow
+        and flow["advancing"] and bool(flow["migration"]) and not press_against_wall
+    )
+    edge_response = edge_response or early_turn
+    reaction_ready = reaction_ready or edge_response
+    # A held pullback into a role-changed level resets travel to the local test.
+    resumption = bool(
+        material and price["protected"] == side and not overlap_range and paired
+        and flow["advancing"] and progress > scale and speed > 0 and not from_edge
+        and extreme >= level - noise and live > level + noise
+        and live >= local_break - 0.15 * noise and live >= breakout - 0.25 * noise
+        and live - extreme <= max(scale * 1.5, price["a10"])
+    )
     press = opposing_level is None or live >= opposing_level - 0.35 * noise
     fresh_release = bool(
         released and speed >= 0.3 * scale and (
@@ -1763,15 +1809,26 @@ def assess_corridor(bars, price, side, flow, spot):
     confirmed_release = fresh_release and (not opposed or wall_cross or hold) and (
         not overlap_range or wall_cross or strong_flow and press
     )
+    # An interior retest can clear its local range before the far edge.
+    interior_release = (
+        released and not opposed and from_edge and material and twice
+        and recovered and strong_flow and flow["sustained"] and bool(flow["forward_migration"])
+        and speed > noise and live >= close and not outer
+    )
+    confirmed_release = confirmed_release or interior_release
     continuation_anchor = min(lows[-3:])
     first_test = k if first is None else first
     pattern, trigger, test = "CORRIDOR_RETEST", max(level, local_break), k
     why = None
     if opening:
         pattern, trigger = "OPENING_DRIVE", side * window[0].open
-        if not opening_ready:
+        if opening_ready and not crossing and not transfer and not flow["sustained"]:
+            why = "AWAIT_OPENING_PARTICIPATION"
+        elif not opening_ready:
             why = "OPENING_NOT_RESOLVED"
-    elif confirmed_release and (not reaction_ready or wall_cross):
+    elif resumption and not wall_cross and not released:
+        trigger = level
+    elif confirmed_release and (not reaction_ready or wall_cross or interior_release or edge_response and opposed):
         accepted = [side * x["level"] for x in crosses if side * x["level"] <= live]
         pattern, trigger = "CORRIDOR_RELEASE", max([breakout, *accepted])
         test = min(range(len(window) - 3, len(window)), key=lows.__getitem__)
@@ -1780,7 +1837,11 @@ def assess_corridor(bars, price, side, flow, spot):
     elif reaction_ready:
         pattern = "BOUNDARY_DEFENCE"
         trigger = max(level, local_break if quote_retest and not recovered else min(close, reaction_line))
-        if opposed and not (higher or sweep or stair or reclaimed and quote_retest):
+        if edge_response:
+            trigger = max(level, local_break if early_turn else min(local_break, close))
+        elif opposed and sweep and not (higher or released or wall_cross):
+            why = "UNCONFIRMED_COUNTER_SWEEP"
+        elif opposed and not (higher or sweep or stair or reclaimed and quote_retest):
             why = "PULLBACK_IN_PROTECTED_SWING"
         elif opposed and not (
             sweep or wall_cross or material and wall[0] in flow["migration"]
@@ -1804,14 +1865,37 @@ def assess_corridor(bars, price, side, flow, spot):
             0 <= opposing_level - live < noise and not wall_cross
         ):
             why = "RETEST_AT_INTACT_EDGE"
+    elif turning_release:
+        pattern, trigger = "CORRIDOR_RELEASE", breakout
+        why = "DEVELOPING_REVERSAL"
     elif fresh_release:
         pattern, trigger = "CORRIDOR_RELEASE", breakout
         why = "UNCONFIRMED_RANGE_RELEASE" if overlap_range else "AWAIT_STRUCTURAL_ACCEPTANCE"
     else:
         why = "PREPARED_WALL_TEST" if defence or trend_retest else "NO_WALL_REACTION_OR_RELEASE"
-    candidate = bool(opening or defence or trend_retest or fresh_release or released and progress > noise)
+    candidate = bool(opening or edge_response or resumption or interior_release or turning_release or defence or trend_retest or fresh_release or released and progress > noise)
     if not why and pattern != "OPENING_DRIVE":
-        if live < trigger - 0.35 * noise or live <= lows[test]:
+        lost_wall = any(side * event["level"] > live for event in crosses
+                        if event["source"].startswith("OI_") and side * event["level"] <= close)
+        if (price["phase"] == "ROTATION" and pattern == "CORRIDOR_RELEASE"
+                and not wall_cross and not flow["migration"] and not edge_response and penetration < noise):
+            why = "UNCONFIRMED_RANGE_RELEASE"
+        elif (opposed and released and penetration < noise and not flow["sustained"]
+              and not wall_cross and not (wall and wall[0] in flow["migration"])):
+            why = "COUNTERMOVE_INSIDE_RETAINED_CORRIDOR"
+        elif (opposed and price["overlap_10"] > 0.8 and not edge_response
+                and not flow["migration"] and not (material and higher and released)):
+            why = "COUNTERMOVE_INSIDE_RETAINED_CORRIDOR"
+        elif pattern == "CORRIDOR_RELEASE" and lost_wall:
+            why = "FAILED_BREAK_ON_QUOTE"
+        elif pattern == "CORRIDOR_RELEASE" and not crossing and not transfer and penetration < noise:
+            why = "UNCONFIRMED_RANGE_RELEASE"
+        elif (pattern == "CORRIDOR_RELEASE" and penetration < noise and speed < noise
+              and live < breakout + noise and (crossing or overlap_range or not flow["sustained"])):
+            why = "UNCONFIRMED_RANGE_RELEASE"
+        elif released and live < close - noise and live < breakout + 0.25 * noise:
+            why = "FAILED_BREAK_ON_QUOTE"
+        elif live < trigger - 0.35 * noise or live <= lows[test]:
             why = "FAILED_BREAK_ON_QUOTE"
         elif pattern == "CORRIDOR_RELEASE" and live < close - (0.5 if overlap_range else 0.8) * noise and not (
             wall_cross and strong_flow and live >= trigger + 0.5 * noise
@@ -1821,23 +1905,30 @@ def assess_corridor(bars, price, side, flow, spot):
             wall_cross and press and strong_flow or hold and recovered and strong_flow
         ):
             why = "COUNTERMOVE_INSIDE_RETAINED_CORRIDOR"
+        elif pattern == "CORRIDOR_RELEASE" and live - trigger > scale and not transfer:
+            why = "RELEASE_ALREADY_TRAVELLED"
         elif pattern == "CORRIDOR_RELEASE" and live - trigger > max(1.1 * scale, 0.65 * price["a10"]):
-            if not (wall_cross and strong_flow and press and live - continuation_anchor <= price["a10"] * 1.65
-                    and len(flow["forward_migration"]) >= 2):
+            supported_turn = edge_response and higher and flow["sustained"] and live - trigger <= price["a10"]
+            extended_drive = (wall_cross and strong_flow and press
+                              and live - continuation_anchor <= price["a10"] * 1.65
+                              and len(flow["forward_migration"]) >= 2)
+            if not (supported_turn or extended_drive):
                 why = "RELEASE_ALREADY_TRAVELLED"
         elif pattern == "BOUNDARY_DEFENCE" and live - extreme > max(1.2 * price["a10"], 2 * scale):
             why = "REACTION_TOO_LATE"
     price_ready = candidate and why is None
     if not why and not paired:
         why = "NO_PAIRED_PARTICIPATION"
-    elif not why and not opening and not (strong_flow or trend_retest or hold and not overlap_range):
+    elif not why and not opening and not (strong_flow or resumption or trend_retest or hold and not overlap_range):
         why = "NO_PATH_MIGRATION"
     evidence = dict(
-        test=side * extreme, previous=side * lows[first] if first is not None else None, level=wall,
+        edge_response=edge_response, resumption=resumption, turning_release=turning_release,
+        interior_release=interior_release, early_turn=early_turn, test=side * extreme,
+        previous=side * lows[first] if first is not None else None, level=wall,
         outer=outer, double=twice, higher=higher, stair_rise=stair, reclaimed=reclaimed, sweep=sweep,
         recovered=recovered, progress=speed, breakout=side * breakout, penetration=penetration,
         released=released, crossing=crossing, wall_cross=wall_cross, opposed=opposed, from_edge=from_edge,
-        aligned_wall=material, quote_retest=quote_retest and not recovered, pressure_at_edge=press,
+        aligned_wall=material, quote_retest=early_turn or quote_retest and not recovered, pressure_at_edge=press,
     )
     return dict(
         side=side, pattern=pattern, spot_signal=price_ready, price_ready=price_ready,
@@ -1849,7 +1940,91 @@ def assess_corridor(bars, price, side, flow, spot):
     )
 
 
-def prepare_corridor(memory, cases, price, snapshot, spot, grid, chain):
+def confirm_reversal_watch(memory, cases, price, snapshot, bars, spot, grid, chain, book, flows):
+    """Carry a defended wall into a later break of the opposing edge."""
+    slot = snapshot["scan"]
+    at = iso(slot)
+    live_expiry = chain.expiry if chain else snapshot.get("listed_expiry")
+    noise = price["noise"]
+    watch = memory.get("reversal_watch")
+    if watch and "opposing_level" in watch:
+        side = watch["side"]
+        item = book.get(str(float(watch["level"])), {})
+        if (
+            (live_expiry is not None and watch["expiry"] != live_expiry)
+            or not bars[0].start < timestamp(watch["prepared_at"]) <= slot
+            or slot - timestamp(watch["prepared_at"]) > PARTICIPATION_INTERVALS * INTERVAL
+            or item.get("role") != side
+            or side * (spot - watch["anchor"]) < -0.25 * noise
+            or side * (spot - watch["origin"]) >= watch["reach"]
+        ):
+            memory.pop("reversal_watch", None)
+            watch = None
+    else:
+        watch = None
+
+    if not watch and chain and price["protected"]:
+        side = -price["protected"]
+        case = next(c for c in cases if c["side"] == side)
+        evidence = case["evidence"]
+        wall = evidence["level"]
+        edge = price["prior_corridor"].get("floor" if side < 0 else "ceiling")
+        edge_level = edge["level"] if edge else None
+        flow = flows[side]
+        if (
+            not wall or edge_level is None or not evidence["outer"] or not evidence["aligned_wall"]
+            or not flow["aligned"] or wall[0] not in flow["demand"]
+            or side * (bars[-1].close - evidence["test"]) < 0.5 * noise
+            or side * (spot - case["trigger_level"]) <= 0
+            or side * (edge_level - spot) <= 0
+        ):
+            return None
+        item = book.get(str(float(wall[0])), {})
+        if item.get("original_role") != side or item.get("role") != side or not item.get("defence_at"):
+            return None
+        # This is the test of the original wall, before the opposing edge moves.
+        if timestamp(item["defence_at"]) < slot - INTERVAL:
+            return None
+        strikes = strike_candidates(grid, spot, side)
+        if not strikes:
+            return None
+        watch = dict(
+            side=side, level=wall[0], anchor=evidence["test"], trigger_level=case["trigger_level"],
+            opposing_level=edge_level, seen_at=at, prepared_at=at, first_test=case["first_test"],
+            reason="AWAIT_REVERSAL_CONFIRMATION", origin=spot, atm=nearest(grid, spot), strikes=strikes,
+            keys={str(float(k)): chain.legs[(k, leg_for(side))].key
+                  for k in strikes if (k, leg_for(side)) in chain.legs},
+            expiry=chain.expiry, reach=max(price["a10"] * 1.15, price["step"], price["a"] * 1.7),
+        )
+        memory["reversal_watch"] = watch
+
+    if not watch or not chain:
+        return None
+    side = watch["side"]
+    level = watch["opposing_level"]
+    flow = flows[side]
+    watch["seen_at"] = at
+    watch["reason"] = "AWAIT_REVERSAL_CONFIRMATION"
+    if (
+        side * (bars[-1].close - level) <= 0
+        or side * (spot - level) < 0.5 * noise
+        or not (flow["aligned"] and flow["sustained"] and flow["advancing"])
+        or not (flow["forward_migration"] or level in flow["demand"])
+    ):
+        return None
+    anchor_case = next(c for c in cases if c["side"] == side)
+    watch["reason"] = "CONFIRMED"
+    return dict(
+        side=side, level=watch["level"], trigger_level=level, anchor=watch["anchor"],
+        first_test=watch["first_test"], test_at=at, pattern="BOUNDARY_DEFENCE",
+        reasons=[], reason="CONFIRMED", candidate=True, price_ready=True, spot_signal=True,
+        evidence={**anchor_case["evidence"], "reversal_handoff": True, "quote_retest": True},
+        priority=(True, True, True, True, anchor_case["evidence"]["progress"]),
+        reversal_seed=watch,
+    )
+
+
+def prepare_corridor(memory, cases, price, snapshot, spot, grid, chain, handoff=None):
     """Carry the opportunity and original strike family through confirmation."""
     at = iso(snapshot["scan"])
     old = memory.get("setup")
@@ -1867,10 +2042,10 @@ def prepare_corridor(memory, cases, price, snapshot, spot, grid, chain):
         if retired:
             old = None
             memory.pop("setup", None)
-    case = max((c for c in cases if c["candidate"]), key=lambda c: c["priority"], default=None)
+    case = handoff or max((c for c in cases if c["candidate"]), key=lambda c: c["priority"], default=None)
     if old and case and old["side"] != case["side"] and not case["price_ready"]:
-        if case["evidence"]["outer"] and case["evidence"]["aligned_wall"]:
-            watch = memory.get("reversal_watch", {})
+        watch = memory.get("reversal_watch", {})
+        if "opposing_level" not in watch and case["evidence"]["outer"] and case["evidence"]["aligned_wall"]:
             same_test = case["side"] == watch.get("side") and case["first_test"] == watch.get("first_test")
             memory["reversal_watch"] = dict(
                 side=case["side"], first_test=case["first_test"], anchor=case["anchor"], level=case["level"],
@@ -1880,9 +2055,11 @@ def prepare_corridor(memory, cases, price, snapshot, spot, grid, chain):
             )
         case = next((c for c in cases if c["side"] == old["side"] and c["candidate"]), None)
     watch = memory.get("reversal_watch")
-    if watch and (watch["side"] * (spot - watch["anchor"]) < -0.25 * price["noise"]
-                  or timestamp(watch["seen_at"]) < snapshot["scan"] - 2 * INTERVAL
-                  or case and case["side"] == watch["side"] and case["price_ready"]):
+    if watch and "opposing_level" not in watch and (
+        watch["side"] * (spot - watch["anchor"]) < -0.25 * price["noise"]
+        or timestamp(watch["seen_at"]) < snapshot["scan"] - 2 * INTERVAL
+        or case and case["side"] == watch["side"] and case["price_ready"]
+    ):
         memory.pop("reversal_watch", None)
     if not case:
         return None, retired
@@ -1891,7 +2068,15 @@ def prepare_corridor(memory, cases, price, snapshot, spot, grid, chain):
     renewed = old and old["test_at"] < case["test_at"] and moved and (
         case["price_ready"] or side * (case["anchor"] - old["anchor"]) < -price["noise"]
     )
-    if not old or old["side"] != side or renewed:
+    seed = case.get("reversal_seed")
+    if seed:
+        key = fingerprint(seed["prepared_at"], side, seed["level"], seed["first_test"])[:20]
+        if not old or old["id"] != key:
+            retired = "REVERSAL_CONFIRMED" if old else retired
+            old = {k: seed[k] for k in ("prepared_at", "side", "origin", "atm", "strikes", "expiry",
+                                       "reach", "first_test")}
+            old.update(id=key, episode=key, keys=dict(seed["keys"]))
+    elif not old or old["side"] != side or renewed:
         if old:
             retired = "NEW_REACTION"
         key = fingerprint(at, side, case["test_at"])[:20]
@@ -2164,8 +2349,15 @@ def participation_quality(rolling, flow, geometry, spread):
     )
     release = geometry.get("emerging") and flow.get("aligned")
     persistent = len(writing) >= 2 and len(writing) * 2 >= len(previous) and writing_loss > spread
+    # A new long build can recoup a local writing phase before the full
+    # 15-minute window turns. A single covering interval cannot use this path.
     recovered = (
         sustained and linked and release
+        or current["classification"] == "LONG_BUILDUP" and linked and bool(flow.get("demand"))
+        and len(samples) >= 3 and all(x["classification"] == "WRITING" for x in samples[1:3])
+        and sum(x["bid_change"] for x in samples[:3]) > spread
+        and sum(x["mid_change"] for x in samples[:3]) > spread
+        and bool(geometry.get("edge_response"))
         or release and linked and transfer and current["bid_change"] >= writing_loss
         and supporting_oi >= writing_oi
     )
@@ -2420,6 +2612,7 @@ def market_step(snapshot, state, chain, prior, tick, rules):
         route=raw.get("oi_basis", "OPTION_CHAIN") if chain else None,
     )
     if error:
+        memory.pop("reversal_watch", None)
         if memory.pop("setup", None):
             context["retired"] = "CANDLE_GAP"
         return context
@@ -2458,7 +2651,9 @@ def market_step(snapshot, state, chain, prior, tick, rules):
         memory.setdefault("directional_drive", {})[leg_for(price["protected"])] = iso(slot)
     levels = [(x, role, src) for x, role, src, _ in nodes]
     cases = [assess_corridor(bars, price, s, flows[s], spot) for s in (1, -1)]
-    setup, reason = prepare_corridor(memory, cases, price, snapshot, spot, grid, chain)
+    handoff = (confirm_reversal_watch(memory, cases, price, snapshot, bars, spot, grid, chain, book, flows)
+               if tick else None)
+    setup, reason = prepare_corridor(memory, cases, price, snapshot, spot, grid, chain, handoff)
     context.update(
         price,
         levels=levels,
@@ -2541,6 +2736,28 @@ def objectives(price, setup, flow, spot):
     separation = max(0.5 * noise, 0.35 * a)
     far = next((x for x in major if x[0] >= wall[0] + separation), None)
     checkpoints = [x for x in forward if x[0] >= floor and x[2].startswith("10M_")]
+    if setup["structure_evidence"].get("edge_response") and not flow["sustained"]:
+        # A fresh turn has no established pace through intermediate pivots.
+        # Use the first distinct swing pair inside the route.
+        limit = min(horizon, wall[0] if wall else horizon)
+        swings = [x for x in checkpoints if x[0] <= limit]
+        if swings:
+            first = swings[0]
+            # In advancing flow, pivots inside a noise band form one
+            # checkpoint. Price the next distinct obstacle or measured leg.
+            spacing = max(noise, separation) if flow["advancing"] else separation
+            second = next((x for x in swings if x[0] >= first[0] + spacing), None)
+            if second:
+                wall, far = first, second
+            elif not wall or wall[0] > horizon:
+                wall, far = first, None
+                if flow["advancing"] and len(swings) > 1:
+                    reach = min(horizon, first[0] + span)
+                    if reach >= first[0] + spacing:
+                        far = (reach, spot + side * reach, "CHECKPOINT_PLUS_10M_SWING", 0)
+        elif not wall or wall[0] > horizon:
+            # Project the last completed range from the new confirmation.
+            projection = min(span, price["a10"], horizon)
     if wall and wall[0] <= horizon:
         distance, _, source, _ = wall
         if (
@@ -2553,10 +2770,14 @@ def objectives(price, setup, flow, spot):
             and source.startswith("PRIOR_") and wall[1] not in weakening
         ):
             return dict(reason="MEASURED_ROUTE_CONSUMED", travelled=consumed, next_wall=wall)
-        if far and far[0] <= horizon:
+        # A distant wall needs evidence of passage through the first barrier.
+        passage = (source.startswith("10M_") or wall[1] in weakening or flow["sustained"] and flow["forward_migration"]
+                   or setup["pattern"] == "CORRIDOR_RELEASE" and flow["advancing"]
+                   and flow["forward_migration"])
+        if far and far[0] <= horizon and passage:
             d1, b1, d2, b2 = distance, source, far[0], far[2]
         elif distance >= 1.65 * a:
-            # Local pivots can price the partial exit, never the final wall.
+            # Price a checkpoint before the selected structural objective.
             checkpoint = next((x for x in checkpoints if x[0] <= distance - separation), None)
             d1, b1 = (checkpoint[0], checkpoint[2]) if checkpoint else (distance / 2, "MIDPOINT_TO_" + source)
             if checkpoint and d1 >= 1.45 * a:
@@ -2581,6 +2802,7 @@ def objectives(price, setup, flow, spot):
             d1, b1 = checkpoints[0][0], checkpoints[0][2]
     return dict(
         reason="PLAN",
+        edge_response=setup["structure_evidence"].get("edge_response", False),
         origin=edge,
         travelled=consumed,
         distances=[d1, d2],
@@ -2650,12 +2872,15 @@ def evaluate_entries(snapshot, state, config, price, chain, history, chain_issue
         anchor_strikes=setup["strikes"],
     )
     reasons = list(setup["reasons"])
+    confirmation_gap = side * (latest.price - setup["trigger_level"])
+    handoff = setup["structure_evidence"].get("reversal_handoff")
     if (
-        side * (latest.price - setup["trigger_level"]) < -0.2 * price["noise"]
+        confirmation_gap < -0.2 * price["noise"]
+        or handoff and confirmation_gap < 0.5 * price["noise"]
         or (
             setup["structure_evidence"].get("quote_retest")
         )
-        and side * (latest.price - setup["trigger_level"]) <= 0
+        and confirmation_gap <= 0
         or side * (latest.price - setup["anchor"]) <= 0
         or side * (latest.price - setup["origin"]) >= setup["reach"]
     ):
@@ -2671,6 +2896,12 @@ def evaluate_entries(snapshot, state, config, price, chain, history, chain_issue
         reset = opposing_drive > state.get("last_exit_at", "") and evidence["recovered"] and (
             evidence["wall_cross"] or evidence["from_edge"] and bool(flow["migration"])
         )
+        # A higher defended floor (lower ceiling for puts) formed after
+        # the exit is an independent test, even before the prior high breaks.
+        if (evidence.get("edge_response") and evidence["higher"]
+                and setup["first_test"] > (last.get("closed_at") or state.get("last_exit_at", ""))
+                and side * (setup["anchor"] - last["anchor"]) > price["noise"]):
+            reset = True
         # A new local candle timestamp cannot reset the same failed
         # displacement. A role change or new forward transfer can.
         failed = last.get("failed_break")
@@ -3546,6 +3777,9 @@ def process_scan(raw_snapshot, prior_state, config=ScanConfig()):
             row = decision["selected"]
             p = open_position(row, snapshot, config)
             state["position"] = p
+            watch = state["structure_memory"].get("reversal_watch")
+            if watch and watch["side"] == p["side"]:
+                state["structure_memory"].pop("reversal_watch")
             state["retired_episodes"].append(row["setup"]["episode"])
             del state["retired_episodes"][:-120]
             position_event(
@@ -3566,7 +3800,7 @@ def process_scan(raw_snapshot, prior_state, config=ScanConfig()):
         and not any(slot_at(snapshot["open"], capture_time(c)) == slot for c in state["captures"])
     ):
         grid = sorted(set(snapshot.get("listed_grid") or chain.grid))
-        keep = set((state["structure_memory"].get("setup") or {}).get("strikes", []))
+        keep = {strike for strike, _ in anchored_strike_pairs(state, chain.expiry)}
         if tick and grid:
             center = grid.index(nearest(grid, tick.price))
             keep.update(grid[max(0, center - 5) : center + 6])
@@ -3869,16 +4103,15 @@ def option_snapshot(state, feed, expiry, listed, spot, slot, clock, errors):
                                            "FAILED_BREAK", "RECLAIMED"))
     position = state.get("position") or {}
     locked = position.get("instrument_key") if position.get("expiry") == expiry else None
-    prepared = (state.get("structure_memory") or {}).get("setup") or {}
-    anchored = prepared.get("strikes", []) if prepared.get("expiry") == expiry else []
-    band.update(anchored)
+    anchored = anchored_strike_pairs(state, expiry)
+    band.update(strike for strike, _ in anchored)
     contracts = [item for item in listed if item["strike"] in band or item["instrument_key"] == locked]
     candidates = {
         (strike, leg)
         for side, leg in ((1, "CE"), (-1, "PE"))
         for strike in strike_candidates(grid, spot.price, side)
     }
-    candidates.update((k,leg_for(prepared["side"])) for k in anchored)
+    candidates.update(anchored)
     previous = next(
         (item for item in reversed(state.get("captures", [])) if item["source"] == feed.source
          and item["expiry"] == expiry and slot - INTERVAL <= timestamp(item["received_at"]) < slot),
@@ -4055,9 +4288,7 @@ def collect_snapshot(state, feed, opens, closes, dispatch, clock):
         if spot and grid:
             center = grid.index(nearest(grid, spot.price))
             band = set(grid[max(0, center - 5):center + 6])
-            prepared = (state.get("structure_memory") or {}).get("setup") or {}
-            if prepared.get("expiry") == expiry:
-                band.update(prepared.get("strikes", []))
+            band.update(strike for strike, _ in anchored_strike_pairs(state, expiry))
             keys = {row["instrument_key"] for row in listed if row["strike"] in band}
             refresh = optional_call(errors, "refresh", quote_snapshot, feed, [INDEX, *sorted(keys)], clock)
             if refresh:

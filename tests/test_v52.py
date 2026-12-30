@@ -336,15 +336,19 @@ class IntegrationTests(unittest.TestCase):
     def test_historical_entry_through_live_cli_and_durable_mocked_smtp(self):
         path = ROOT / "audit/market_scan_v2_live_2026-12-29.jsonl"
         with path.open() as f:
-            frames = [m.legacy_frame(r) for r in m.iter_audit_rows(f) if (r.get("slot") or "")[11:16]
-                      in ("09:15", "09:18")]
-        self.assertEqual(len(frames), 2)
-        first, second = frames
+            frames = [m.legacy_frame(r) for r in m.iter_audit_rows(f) if "09:15" <= (r.get("slot") or "")[11:16] <= "09:33"]
+        self.assertEqual(len(frames), 7)
+        second = frames[-1]
         current = m.timestamp(second["refresh"]["received_at"]) + timedelta(seconds=1)
         day = current.date()
         initial = {"version": m.STATE_SCHEMA, "v2_schema": m.V2_SCHEMA, "day": day.isoformat(),
                    "position": None, "outbox": []}
-        state, _, _, _ = m.process_scan(first, initial, m.ScanConfig(mode="live"))
+        state = initial
+        for frame in frames[:-1]:
+            state, decision, _, _ = m.process_scan(frame, state, m.ScanConfig(mode="live"))
+            self.assertIsNone(state["position"])
+            if frame["through"][11:16] == "09:18":
+                self.assertEqual(decision["decision"], "AWAIT_OPENING_PARTICIPATION")
         with patch.dict(os.environ, {m.ENTRY_APPROVAL_ENV: "0"}):
             paused, decision, _, events = m.process_scan(second, state, m.ScanConfig(mode="live"))
         self.assertEqual(decision["decision"], "SHADOW_ENTRY_DISABLED")
@@ -369,7 +373,7 @@ class IntegrationTests(unittest.TestCase):
             ), patch.object(m, "collect_snapshot", return_value=second):
                 self.assertEqual(m.main(["--scan"]), 0)
                 saved = json.loads(state_path.read_text())
-                self.assertEqual(saved["position"]["strike"], 25400)
+                self.assertEqual(saved["position"]["strike"], 25250)
                 self.assertEqual(saved["outbox"][0]["status"], "CLAIMED")
                 self.assertEqual(m.main(["--arm-delivery"]), 0)
                 self.assertEqual(json.loads(state_path.read_text())["outbox"][0]["smtp_stage"], "ARMED_NO_NETWORK")
@@ -378,7 +382,7 @@ class IntegrationTests(unittest.TestCase):
                     def send(message):
                         item = json.loads(state_path.read_text())["outbox"][0]
                         self.assertEqual(item["smtp_stage"], "LOCAL_SEND_STARTED")
-                        self.assertEqual(str(message["Subject"]), "NIFTY 25400 PE ENTRY")
+                        self.assertEqual(str(message["Subject"]), "NIFTY 25250 CE ENTRY")
                         self.assertIn("Premium T1/T2", message.get_content())
                         return {}
                     smtp.send_message.side_effect = send
