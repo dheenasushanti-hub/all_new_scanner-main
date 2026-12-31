@@ -208,7 +208,8 @@ def event_record(engine, day, slot, event):
     return dict(
         engine=engine.VERSION, day=day, slot=slot, kind=event["kind"], id=event["id"], position=p["id"],
         detected=event["detected_at"], observed=event["observed_at"],
-        strike=p["strike"], leg=p["instrument_type"], pattern=p.get("pattern"),
+        strike=p["strike"], leg=p["instrument_type"], expiry=p.get("expiry"), pattern=p.get("pattern"),
+        opportunity_kind=p.get("opportunity_kind"),
         entry=entry, ref_bid=v, entry_spot=p["entry_spot"], stop=p["initial_premium_stop"],
         t1_spot=p["target"], t2_spot=p["target2"],
         t1_premium=(p.get("premium_targets") or [None, None])[0],
@@ -216,6 +217,7 @@ def event_record(engine, day, slot, event):
         result=event["reason"], fraction=p.get("fraction"), trail_peak=peak,
         peak_giveback=round(peak - v, 4) if final and peak is not None and v is not None else None,
         reference_points=round(pl, 4) if pl is not None else None,
+        sequence_validated_points=event.get("reference_result_points"),
         extension=p.get("target2_extended_at"),
         quote_basis=p.get("last_bid_basis"), sequence=p.get("bid_sequence"),
         gap=p.get("gap_from"), stop_ambiguity=p.get("trade_stop_ambiguity"),

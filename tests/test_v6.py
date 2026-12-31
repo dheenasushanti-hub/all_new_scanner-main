@@ -66,9 +66,9 @@ class ArchiveV6(unittest.TestCase):
 
     def test_dec31_support_and_delayed_release_resolved(self):
         tape = self.data["31"]
-        for slot in ("09:21", "10:33", "12:24", "12:33", "12:36", "12:39", "13:36", "14:54"):
+        for slot in ("09:21", "10:33", "12:09", "12:24", "12:33", "12:36", "12:39", "13:36", "14:54"):
             self.assertFalse(any(e["kind"] == "ENTRY" for e in tape[slot][-1]), slot)
-        carried = [tape[s][2]["structure_memory"]["opportunities"]["CE"]
+        carried = [tape[s][2]["structure_memory"]["opportunities"]["CE:REACTION"]
                    for s in ("12:33", "12:36", "12:39")]
         self.assertEqual({p["id"] for p in carried}, {carried[0]["id"]})
         self.assertEqual({p["stage"] for p in carried}, {"PREPARED"})
@@ -81,8 +81,29 @@ class ArchiveV6(unittest.TestCase):
         self.assertEqual((position["instrument_type"], position["strike"]), ("CE", 25000))
         self.assertEqual((position["target"], position["target2"]), (25100, 25150))
         self.assertAlmostEqual(position["entry_ask"] - position["initial_premium_stop"], 12)
-        self.assertEqual(tape["12:42"][2]["structure_memory"]["opportunities"]["CE"]["stage"], "ACTIVE")
+        self.assertEqual(tape["12:42"][2]["structure_memory"]["opportunities"]["CE:REACTION"]["stage"], "ACTIVE")
         self.assertEqual(tape["12:57"][2]["structure_memory"]["last_opportunity"]["stage"], "COMPLETED")
+
+    def test_dec31_afternoon_rejection_and_independent_recovery(self):
+        tape = self.data["31"]
+        watch = tape["13:21"][2]["structure_memory"]["opportunities"]["PE:REACTION"]
+        self.assertEqual(watch["level"], 25250)
+        self.assertEqual(watch["trigger_level"], 25219.60)
+        self.assertNotIn("holds", watch)
+        assessed = next(p for p in tape["13:21"][4]["price_context"]["assessments"] if p.get("id") == watch["id"])
+        self.assertEqual(assessed["holds"], 2)
+        self.assertFalse(tape["13:21"][-1])
+        rejection, = tape["13:24"][-1]
+        self.assertEqual(rejection["kind"], "ENTRY")
+        position = rejection["position"]
+        self.assertEqual(position["setup_id"], watch["id"])
+        self.assertEqual(position["opportunity_kind"], "BULLISH_TO_BEARISH_REVERSAL")
+        self.assertIn(position["strike"], (25250, 25300))
+        self.assertEqual(position["target2"], 25150)
+        self.assertGreater(tape["13:24"][4]["price_context"]["last_close"], 25200)
+        self.assertFalse(any(e["kind"] == "ENTRY" for e in tape["13:30"][-1]))
+        recovery, = tape["14:15"][-1]
+        self.assertEqual((recovery["kind"], recovery["position"]["instrument_type"]), ("ENTRY", "CE"))
 
     def test_no_entry_if_refresh_reclaims_trigger(self):
         raw, before, *_ = self.data["31"]["12:42"]
@@ -105,11 +126,14 @@ class ArchiveV6(unittest.TestCase):
 
     def test_dec30_reversal_is_kept(self):
         tape = self.data["30"]
-        watch = tape["09:48"][2]["structure_memory"]["opportunities"]["PE"]
-        self.assertEqual((watch["level"], watch["trigger_level"], watch["stage"]), (25500, 25450, "PREPARED"))
-        self.assertEqual(tape["10:00"][2]["structure_memory"]["opportunities"]["PE"]["id"], watch["id"])
-        pos = tape["10:03"][2]["position"]
-        self.assertEqual((pos["instrument_type"], pos["strike"], pos["entry_ask"]), ("PE", 25550, 169.6))
+        watch = tape["09:48"][2]["structure_memory"]["opportunities"]["PE:REACTION"]
+        self.assertEqual((watch["level"], watch["stage"]), (25500, "PREPARED"))
+        self.assertGreater(watch["trigger_level"], 25450)
+        entry, = tape["09:57"][-1]
+        self.assertEqual(entry["kind"], "ENTRY")
+        pos = entry["position"]
+        self.assertEqual((pos["instrument_type"], pos["strike"], pos["entry_ask"]), ("PE", 25550, 159.9))
+        self.assertEqual(pos["setup_id"], watch["id"])
 
     def test_dec23_rejection_and_reversal_are_distinct(self):
         tape = self.data["23"]
@@ -121,6 +145,13 @@ class ArchiveV6(unittest.TestCase):
                          ("ENTRY", 25500, 160.50))
         self.assertEqual((ce["kind"], ce["position"]["strike"], ce["position"]["entry_ask"]),
                          ("ENTRY", 25250, 211.90))
+        boundary, = tape["12:18"][-1]
+        setup = tape["12:18"][3]["selected"]["setup"]
+        self.assertEqual(setup["confirmation_basis"], "QUOTE_AFTER_ORDERED_RETEST")
+        self.assertEqual((boundary["kind"], boundary["position"]["strike"], boundary["position"]["entry_ask"]),
+                         ("ENTRY", 25250, 218.80))
+        self.assertEqual([(e["kind"], e["premium"]) for slot in ("12:21", "12:24") for e in tape[slot][-1]],
+                         [("T1", 234.55), ("T2", 258.85)])
 
     def test_expiry_and_no_overlapping_positions(self):
         tape = self.data["29"]
@@ -148,3 +179,19 @@ class ArchiveV6(unittest.TestCase):
         self.assertEqual(result["oi_levels"], legacy["oi_levels"])
         self.assertEqual(result["position"]["premium_stop"], 201)
         self.assertNotIn("reversal_watch", result["structure_memory"])
+
+    def test_schema_7_migration_rebases_legacy_destination_without_losing_strike_family(self):
+        state = deepcopy(self.data["31"]["13:21"][2])
+        state["unified_schema"] = 7
+        state["last_closed_by_side"] = dict(PE=dict(side=-1, level=25100, trigger=25090, target=25050,
+                                                     closed_at=m.iso(at(40))))
+        legacy = state["structure_memory"]["opportunities"].pop("PE:REACTION")
+        state["structure_memory"]["opportunities"]["PE"] = legacy
+        legacy.update(barrier=25200, trigger_level=25200, holds=1, structure_evidence={"holds": 2})
+        identity, family = legacy["id"], legacy["strikes"][:]
+        m.migrate_opportunities(state)
+        restored = state["structure_memory"]["opportunities"]["PE:REACTION"]
+        self.assertEqual((restored["id"], restored["strikes"]), (identity, family))
+        self.assertTrue(restored["rebase_trigger"])
+        self.assertNotIn("holds", restored)
+        self.assertEqual(state["closed_routes"][0]["destination"], 25050)
