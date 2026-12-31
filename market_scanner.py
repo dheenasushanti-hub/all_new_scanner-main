@@ -25,7 +25,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-VERSION = "6.0.0"
+VERSION = "6.2.0"
 STATE_SCHEMA = "145.0.0"
 IST = timezone(timedelta(hours=5, minutes=30))
 MINUTE = timedelta(minutes=1)
@@ -988,7 +988,7 @@ def normalize_snapshot(raw):
 FULL_TIER = "timestamped_level1_chain_and_candles"
 STOP_POINTS = 12.0
 ENTRY_APPROVAL_ENV = "NIFTY_V3_APPROVE_ENTRIES"
-ENGINE_SCHEMA = 7
+ENGINE_SCHEMA = 9
 PARTICIPATION_INTERVALS = 5
 
 
@@ -1616,6 +1616,19 @@ def structural_route(price, side, spot):
     return sorted(result.values(), key=lambda row: row["distance"])
 
 
+def reaction_line(bars, side):
+    """A local close times departure from the wall. The next wall is the destination."""
+    if len(bars) == 3:
+        return side * max(directional_extent(bar, side) for bar in bars)
+    return side * max(side * bar.close for bar in bars[-4:-1])
+
+
+def reaction_sequence(item, side):
+    if item.get("role") != side:
+        return ""
+    return max(item.get("defended_test") or "", item.get("failed_at") or "")
+
+
 def proposals(price, bars, snapshot, side, flow, spot):
     """Describe structural opportunities for this side. Local prices supply triggers only."""
     noise, scale, step = price["noise"], price["a"], price["step"]
@@ -1625,8 +1638,7 @@ def proposals(price, bars, snapshot, side, flow, spot):
     signed = side * spot
     low = lambda b: -directional_extent(b, -side)
     high = lambda b: directional_extent(b, side)
-    test = min(enumerate(latest), key=lambda pair: low(pair[1]))
-    index, candle = test
+    candle = min(latest, key=low)
     anchor = low(candle)
     touch_width = max(level_zone(scale), min(level_zone(price["a10"]), step / 3)) if step else level_zone(scale)
     # Interactions are anchored to a ledger level. An unverified OI imbalance cannot start a reversal.
@@ -1650,25 +1662,16 @@ def proposals(price, bars, snapshot, side, flow, spot):
         item, holds, observed_turn = min(reactions, key=lambda e: (not e[1], abs(side * e[0]["level"] - anchor), -e[1]))
         level = item["level"]
         flow_on_level = level in flow["migration"] or level in flow["demand"]
-        # A fresh retreat from an isolated test must show a break of its lane. Repeated
-        # defence with participation can use a completed local pivot inside that lane.
-        reaction_line = max(side * b.close for b in latest[-4:-1])
-        prior_edge = price["prior_corridor"].get("ceiling" if side > 0 else "floor")
-        opposing = next(iter(structural_route(price, side, spot)), None)
-        barrier = opposing["level"] if opposing else prior_edge["level"] if prior_edge else None
-        if holds == 1:
-            if len(bars) == 3:
-                reaction_line = max(map(high, bars))
-            elif (price["protected"] != side and barrier is not None
-                  and 0 < side * (barrier - spot) <= price["a10"]):
-                reaction_line = side * barrier
+        route = structural_route(price, side, spot)
+        opposing = next((wall for wall in route if wall["anchored"]), None)
         # Keep the reaction as a watch even in a mixed interval when the level has held repeatedly.
         if holds >= 2 or flow["aligned"]:
+            origin_test = reaction_sequence(item, side) or item.get("test_at") or iso(candle.start + MINUTE)
             candidates.append(dict(side=side, pattern="BOUNDARY_DEFENCE", level=level,
-                                   trigger_level=side * reaction_line, anchor=side * anchor,
-                                   test_at=item.get("test_at") or iso(candle.start + MINUTE),
-                                   first_test=item.get("test_at") or iso(candle.start + MINUTE),
-                                   barrier=barrier, entry_flow=flow_on_level or observed_turn, holds=holds,
+                                   trigger_level=reaction_line(bars, side), anchor=side * anchor,
+                                   test_at=origin_test, first_test=origin_test,
+                                   barrier=opposing["level"] if opposing else None,
+                                   entry_flow=flow_on_level or observed_turn,
                                    observed_turn=observed_turn,
                                    confirmation="REACTION"))
 
@@ -1691,7 +1694,7 @@ def proposals(price, bars, snapshot, side, flow, spot):
         candidates.append(dict(side=side, pattern="CORRIDOR_RELEASE", level=level, trigger_level=level,
                                anchor=side * min(side * level, min(map(low, bars[-3:]))),
                                test_at=iso(slot), first_test=item.get("break_at") or iso(slot),
-                               barrier=None, entry_flow=flow["aligned"], holds=0,
+                               barrier=None, entry_flow=flow["aligned"],
                                confirmation="PROVISIONAL_LEVEL" if event.get("provisional") else "ACCEPTED_LEVEL"))
     if len(bars) >= 6 and flow["aligned"]:
         frame = bars[-12:-3]
@@ -1707,13 +1710,28 @@ def proposals(price, bars, snapshot, side, flow, spot):
                 candidates.append(dict(side=side, pattern="CORRIDOR_RELEASE", level=level,
                                        trigger_level=side * trigger, anchor=side * min(map(low, bars[-3:])),
                                        test_at=iso(slot), first_test=item.get("test_at") or iso(slot),
-                                       barrier=None, entry_flow=True, holds=0, confirmation="CONTINUATION"))
+                                       barrier=None, entry_flow=True, confirmation="CONTINUATION"))
     return candidates
 
 
 def opportunity_key(snapshot, proposal):
+    confirmation = proposal["confirmation"]
+    if confirmation in ("ACCEPTED_LEVEL", "PROVISIONAL_LEVEL"):
+        confirmation = "ROLE_BREAK"
     return fingerprint(snapshot["open"].date().isoformat(), proposal["side"], proposal["level"],
-                       proposal["first_test"], proposal["confirmation"])[:20]
+                       proposal["first_test"], confirmation)[:20]
+
+
+def opportunity_kind(plan, price):
+    side = plan["side"]
+    reaction = plan["confirmation"] == "REACTION"
+    if reaction and price["protected"] == -side:
+        return "BEARISH_TO_BULLISH_REVERSAL" if side > 0 else "BULLISH_TO_BEARISH_REVERSAL"
+    if reaction and price["pause"]:
+        return "BOUNDARY_ROTATION"
+    if plan["confirmation"] in ("ACCEPTED_LEVEL", "PROVISIONAL_LEVEL"):
+        return "RESISTANCE_BREAKOUT" if side > 0 else "SUPPORT_BREAKDOWN"
+    return "BULLISH_CONTINUATION" if side > 0 else "BEARISH_CONTINUATION"
 
 
 def create_opportunity(snapshot, plan, price, grid, chain, spot):
@@ -1723,7 +1741,7 @@ def create_opportunity(snapshot, plan, price, grid, chain, spot):
     return {**plan, "id": key, "episode": key, "stage": "WATCH", "prepared_at": iso(snapshot["scan"]),
             "origin": spot, "atm": nearest(grid, spot) if grid else None, "strikes": strikes,
             "expiry": chain.expiry if chain else snapshot.get("listed_expiry"), "keys": {},
-            "a": price["a"], "evidence": [], "reason": "WATCHING_STRUCTURE"}
+            "kind": opportunity_kind(plan, price), "evidence": []}
 
 
 def invalidate_opportunity(opp, price, bars, slot, spot, expiry):
@@ -1737,14 +1755,12 @@ def invalidate_opportunity(opp, price, bars, slot, spot, expiry):
         return "STRUCTURE_INVALIDATED"
     if any(x["side"] == -side and side * (x["level"] - opp["level"]) <= 0 for x in price["accepted"]):
         return "LEVEL_REVERSED"
-    if side * (spot - opp["trigger_level"]) > max(price["a10"], opp.get("prepared_range", 0)):
+    if all(side * (b.close - opp["trigger_level"]) > price["a10"] for b in bars[-2:]):
         return "MOVE_ALREADY_TRAVELLED"
     if (opp["barrier"] is not None and side * (opp["barrier"] - opp["trigger_level"]) > price["noise"]
             and all(side * (b.close - opp["barrier"]) > 0 for b in bars[-2:])
             and side * (spot - opp["barrier"]) > price["noise"]):
         return "ORIGINAL_ROUTE_SPENT"
-    if slot - timestamp(opp["last_test_at"]) >= 30 * MINUTE:
-        return "STRUCTURE_NO_LONGER_RECENT"
     return None
 
 
@@ -1754,6 +1770,13 @@ def advance_opportunity(opp, price, snapshot, bars, flow, spot, grid, chain):
     now = iso(slot)
     side = opp["side"]
     noise = price["noise"]
+    wall = price["level_book"].get(opp["level"], {})
+    reaction = opp["confirmation"] == "REACTION"
+    holds = level_holds(wall, side) if wall.get("role") == side else 0
+    defended_at = reaction_sequence(wall, side)
+    if reaction and (opp.pop("rebase_trigger", False) or defended_at > opp["test_at"]):
+        # A new independent defence can form a new departure line without changing the thesis.
+        opp.update(trigger_level=reaction_line(bars, side), test_at=max(defended_at, opp["test_at"]))
     if not opp["strikes"] and grid:
         opp["strikes"] = strike_candidates(grid, opp["origin"], side)
         opp["atm"] = nearest(grid, opp["origin"])
@@ -1770,14 +1793,34 @@ def advance_opportunity(opp, price, snapshot, bars, flow, spot, grid, chain):
     aligned = sum(e["aligned"] for e in samples[-3:])
     migration = set(flow["migration"] + flow["demand"])
     route_evidence = set().union(*(set(e["levels"]) for e in samples[-3:] if e["aligned"]))
+    lows = [-directional_extent(b, -side) for b in bars[-3:]]
+    improving_structure = lows[0] < lows[1] < lows[2]
+    closing_progress = side * (bars[-1].close - bars[-3].open)
+    closes = [side * b.close for b in bars[-3:]]
+    ordered_closes = all(a < b for a, b in pairwise(closes))
+    distance_to_trigger = side * opp["trigger_level"] - closes[-1]
+    defended_stair = (reaction and 0 <= distance_to_trigger < 0.5 * noise and holds >= 2
+                      and flow["aligned"] and improving_structure
+                      and ordered_closes and side * spot - lows[0] >= noise
+                      and opp["level"] in flow.get("writing", ()))
+    defended_departure = (
+        reaction and holds >= 2 and flow["aligned"] and improving_structure and closing_progress >= noise
+        and (flow["signed_move"] or 0) >= noise
+        and any(item in migration for item in (opp["level"], opp["barrier"]))
+    )
     pressure = bool(flow["aligned"] and (aligned >= 2 or flow["sustained"] or opp["level"] in migration
+                                        or defended_departure or defended_stair
                                         or opp.get("observed_turn") and flow["demand"]
                                         or opp["confirmation"] == "ACCEPTED_LEVEL" and migration))
     tied_intervals = sum(e["aligned"] and opp["level"] in e["levels"] for e in samples[-3:])
-    ready = (opp["stage"] in ("PREPARED", "CONFIRMED") or flow["aligned"]
-             and (opp["confirmation"] != "REACTION" or tied_intervals or flow["sustained"] or opp.get("observed_turn")))
+    recent_defence = bool(defended_at and timestamp(defended_at) > slot - INTERVAL)
+    paired_preparation = flow["aligned"] and (
+        not reaction or defended_departure or defended_stair or tied_intervals
+        or flow["sustained"] or opp.get("observed_turn"))
+    retest_preparation = reaction and holds >= 2 and recent_defence and aligned > 0
+    ready = opp["stage"] in ("PREPARED", "CONFIRMED") or paired_preparation or retest_preparation
     if ready and opp["stage"] == "WATCH":
-        if not opp["entry_flow"] and grid:
+        if not opp["entry_flow"] and grid and flow["aligned"]:
             # A price-only watch has no committed family. Anchor it at the
             # first paired observation, then retain its contract identities.
             opp.update(strikes=strike_candidates(grid, spot, side), atm=nearest(grid, spot), keys={})
@@ -1793,7 +1836,7 @@ def advance_opportunity(opp, price, snapshot, bars, flow, spot, grid, chain):
     accepted = [event for event in price["accepted"] if event["side"] == side
                 and side * (event["level"] - opp["level"]) > noise
                 and side * (bars[-1].close - event["level"]) > 0]
-    if opp["confirmation"] == "REACTION" and accepted and flow["aligned"]:
+    if reaction and accepted and flow["aligned"]:
         # Real acceptance inside the watched lane also establishes the original thesis.
         released = max(accepted, key=lambda event: side * event["level"])["level"]
         if side * (released - trigger) < 0:
@@ -1805,18 +1848,20 @@ def advance_opportunity(opp, price, snapshot, bars, flow, spot, grid, chain):
     open_time = slot - snapshot["open"]
     opening_range = bars[:3]
     opening_clear = side * bars[-1].close > max(directional_extent(b, side) for b in opening_range)
-    lows = [-directional_extent(b, -side) for b in bars[-3:]]
-    improving_structure = lows[0] < lows[1] < lows[2]
-    renewed_defence = (opp["confirmation"] == "REACTION" and price["protected"] == side
-                       and opp["holds"] >= 2 and flow["aligned"] and (
-                           opp["level"] in migration or improving_structure and aligned >= 2))
-    quoted_release = (renewed_defence and improving_structure and close_gap > -0.5 * noise and quote_gap > 0)
-    opp["confirmation_basis"] = "QUOTE_AFTER_DEFENDED_STAIR" if quoted_release and close_gap <= 0 else "CLOSED_TRIGGER"
+    renewed_defence = (reaction and price["protected"] == side
+                       and holds >= 2 and flow["aligned"] and (
+                           opp["level"] in migration or improving_structure and aligned >= 2
+                           and (flow["signed_move"] or 0) >= noise))
+    quoted_release = ((defended_stair or renewed_defence and improving_structure)
+                      and close_gap > -0.5 * noise and quote_gap > 0)
+    observed_transfer = (flow["sustained"] and flow["advancing"] and opp["level"] in flow["migration"]
+                         and ordered_closes and closing_progress >= noise
+                         and close_gap >= 0.5 * noise and quote_gap >= noise)
     reason = None
     initial_watch = timestamp(opp["prepared_at"]) <= snapshot["open"] + INTERVAL
     opening_release = open_time <= 2 * INTERVAL and opening_clear and flow["sustained"] and close_gap >= 0.5 * noise
     if (open_time <= 2 * INTERVAL and not opening_release
-            or initial_watch and opp["holds"] <= 1 and not opening_clear):
+            or initial_watch and holds <= 1 and not opening_clear):
         reason = "OPENING_RANGE_UNRESOLVED"
     elif not ready:
         reason = "WATCHING_STRUCTURE"
@@ -1829,26 +1874,25 @@ def advance_opportunity(opp, price, snapshot, bars, flow, spot, grid, chain):
     elif (opp["confirmation"] == "CONTINUATION"
           and (price["protected"] != side or price["pause"])):
         reason = "AWAIT_DIRECTIONAL_CONTINUATION"
-    elif opp["confirmation"] == "REACTION":
+    elif reaction:
         accepted_level = price["level_book"].get(opp.get("accepted_reaction_level"), {})
         accepted_reaction = (flow["aligned"] and (opp.get("accepted_reaction_at") == now
                              or flow["sustained"] and accepted_level.get("role") == side
                              and opp.get("accepted_reaction_level") in migration))
-        if opp["holds"] == 1 and not (flow["sustained"] or accepted_reaction or (
-            price["protected"] == -side and improving_structure and flow["aligned"] and opp["level"] in route_evidence
+        if holds == 1 and not (opening_release or accepted_reaction or flow["sustained"] and (
+            opp["level"] in flow["migration"] or opp["barrier"] in flow["migration"]
+            or opp["level"] in flow["demand"] and price["protected"] != -side
+            or improving_structure and closing_progress >= price["a"] and flow["advancing"] and opp["level"] in migration
         )):
             reason = "AWAIT_FOLLOW_THROUGH"
         elif price["pause"] and tied_intervals < 2 and not (
-            accepted_reaction or renewed_defence or opening_release
+            accepted_reaction or renewed_defence or opening_release or defended_departure or defended_stair
             or opp.get("observed_turn") and improving_structure and bool(flow["demand"])
         ) and not (
             flow["sustained"] and side * price["progress"] >= price["a"] and flow["forward_migration"]
-            or opp["holds"] >= 3 and opp["level"] in migration
-            and side * (bars[-1].close - bars[-3].open) >= price["a"] - 0.5 * noise
+            or holds >= 3 and opp["level"] in migration and closing_progress >= price["a"] - 0.5 * noise
         ):
             reason = "AWAIT_RANGE_EDGE_PARTICIPATION"
-        elif close_gap > price["a"] and not (flow["sustained"] and flow["advancing"]):
-            reason = "RELEASE_LOST_PACE"
     elif opp["confirmation"] == "PROVISIONAL_LEVEL" and not (
         flow["sustained"] and opp["level"] in migration and close_gap >= 0.5 * noise and quote_gap >= noise
         or price["level_book"].get(opp["level"], {}).get("role") == side and
@@ -1857,95 +1901,130 @@ def advance_opportunity(opp, price, snapshot, bars, flow, spot, grid, chain):
         reason = "AWAIT_PROVISIONAL_ACCEPTANCE"
     elif (opp["confirmation"] in ("ACCEPTED_LEVEL", "PROVISIONAL_LEVEL")
           and price["overlap_3"] > 0.5 and close_gap < price["a"]
-          and price["level_book"].get(opp["level"], {}).get("flips", 0) >= 2
-          and price["level_book"].get(opp["level"], {}).get("interaction") != "RETEST_HELD"):
+          and wall.get("flips", 0) >= 2 and wall.get("interaction") != "RETEST_HELD" and not observed_transfer):
         reason = "AWAIT_STABLE_ROLE_RETEST"
     elif opp["confirmation"] == "ACCEPTED_LEVEL" and price["pause"]:
-        closing_drive = (flow["advancing"] and side * (bars[-1].close - bars[-3].open) > price["a"]
-                         and bool(flow["forward_migration"]))
+        local_transfer = any(abs(opp["level"] - level) <= price["step"] for level in flow["migration"])
+        closing_drive = (flow["advancing"] and closing_progress > price["a"] and local_transfer)
         sustained_release = (flow["sustained"] and flow["advancing"] and side * price["progress"] >= price["a"]
                              and close_gap >= 0.5 * noise and (close_gap >= noise or opp["level"] in migration))
-        if not (closing_drive or sustained_release):
+        if not (observed_transfer or closing_drive or sustained_release):
             reason = "AWAIT_ACCEPTANCE_FOLLOW_THROUGH"
 
-    opp["reason"] = reason or "QUALIFIED_STRUCTURE"
-    opp["reasons"] = [reason] if reason else []
-    opp["a"] = price["a"]
     if not reason:
         opp.setdefault("trigger_at", now)
         opp["confirmed_at"] = now
         opp["stage"] = "CONFIRMED"
-    opp["structure_evidence"] = dict(
-        higher=opp["holds"] >= 2, edge_response=opp["confirmation"] == "REACTION",
-        wall_cross=opp["confirmation"] == "ACCEPTED_LEVEL", crossing=opp["confirmation"] == "ACCEPTED_LEVEL",
-        released=close_gap > 0, breakout=trigger, test=opp["anchor"], from_edge=True,
-        recovered=opp["confirmation"] == "REACTION", outer=True, double=opp["holds"] >= 2,
-        holds=level_holds(price["level_book"].get(opp["level"], {}), side),
-        aligned_wall=True, quote_retest=True, supporting_intervals=aligned,
-        route_evidence=sorted(route_evidence), confirmation=opp["confirmation"])
-    return opp
+    elif opp["stage"] == "CONFIRMED":
+        opp["stage"] = "PREPARED"
+    return dict(
+        **opp, a=price["a"], reason=reason or "QUALIFIED_STRUCTURE", reasons=[reason] if reason else [],
+        confirmation_basis=("QUOTE_AFTER_ORDERED_RETEST" if defended_stair and quoted_release and close_gap <= 0
+                            else "QUOTE_AFTER_DEFENDED_STAIR" if quoted_release and close_gap <= 0 else "CLOSED_TRIGGER"),
+        structure_evidence=dict(holds=holds, breakout=trigger, supporting_intervals=aligned,
+                                route_evidence=sorted(route_evidence), close_gap=close_gap,
+                                departure=defended_departure, confirmation=opp["confirmation"]))
+
+
+def opportunity_lane(opportunity):
+    side = leg_for(opportunity["side"])
+    route = "REACTION" if opportunity["confirmation"] == "REACTION" else "RELEASE"
+    return side + ":" + route
+
+
+def retire_opportunity(memory, leg, identity, stage, reason, at):
+    pending = memory.get("opportunities", {})
+    key = next((k for k, case in pending.items() if case["id"] == identity and leg_for(case["side"]) == leg), None)
+    if key is not None:
+        pending.pop(key)
+        memory["last_opportunity"] = dict(id=identity, stage=stage, reason=reason, at=iso(at))
+
+
+def opportunity_priority(view, price):
+    evidence = view["structure_evidence"]
+    return (evidence["supporting_intervals"], view["side"] == price["direction"],
+            evidence["holds"], view["prepared_at"])
+
+
+def actionable_views(views, price):
+    """An accepted break owns its origin until an independent defence supersedes it."""
+    releases = {(view["side"], view["level"]): view for view in views
+                if view["confirmation"] in ("ACCEPTED_LEVEL", "PROVISIONAL_LEVEL")}
+    for view in views:
+        release = releases.get((view["side"], view["level"]))
+        if view["confirmation"] == "REACTION" and release:
+            wall = price["level_book"].get(view["level"], {})
+            retested = wall.get("interaction") == "RETEST_HELD" and view["test_at"] > release["test_at"]
+            if not retested and (not release["reasons"] or release["reason"] == "AWAIT_STABLE_ROLE_RETEST"):
+                yield {**view, "reason": "ORIGIN_HAS_CONTROLLING_BREAK", "reasons": ["ORIGIN_HAS_CONTROLLING_BREAK"]}
+                continue
+        yield view
 
 
 def progress_opportunities(state, price, snapshot, bars, flows, spot, grid, chain):
+    """Maintain one reaction and one release per side, with a single global active position."""
     memory = state["structure_memory"]
     slot = snapshot["scan"]
     expiry = chain.expiry if chain else snapshot.get("listed_expiry")
     pending = memory.setdefault("opportunities", {})
     retired = state["retired_episodes"]
-    assessments = []
-    for side in (1, -1):
-        leg = leg_for(side)
-        current = pending.get(leg)
-        if current and current["stage"] == "ACTIVE":
-            assessments.append(dict(side=side, stage="ACTIVE", level=current["level"], reason="POSITION_MANAGED"))
-            continue
-        if current:
+    assessments, choices = [], []
+    position = state.get("position") or {}
+    for current in list(pending.values()):
+        side = current["side"]
+        if current["stage"] == "ACTIVE":
+            if position.get("setup_id") == current["id"]:
+                assessments.append(dict(side=side, stage="ACTIVE", level=current["level"], reason="POSITION_MANAGED"))
+                continue
+            reason = "POSITION_NO_LONGER_HELD"
+        else:
             reason = invalidate_opportunity(current, price, bars, slot, spot, expiry)
-            if reason:
-                memory["last_opportunity"] = dict(id=current["id"], stage="INVALIDATED", reason=reason, at=iso(slot))
-                pending.pop(leg)
-                current = None
+        if reason:
+            retire_opportunity(memory, leg_for(side), current["id"], "INVALIDATED", reason, slot)
+            if reason not in ("CANDLE_GAP", "EXPIRY_CHANGED"):
+                retired.append(current["id"])
+                del retired[:-120]
 
-        plans = proposals(price, bars, snapshot, side, flows[side], spot)
-        plans = [p for p in plans if opportunity_key(snapshot, p) not in retired]
-        if current:
-            touched = [p for p in plans if p["level"] == current["level"] and p["confirmation"] == current["confirmation"]]
-            if touched:
-                current["last_test_at"] = iso(slot)
-                current["test_at"] = max(current["test_at"], *(p["test_at"] for p in touched))
-                reaction = next((p for p in touched if p["confirmation"] == "REACTION"), None)
-                if (reaction and current["stage"] != "CONFIRMED" and reaction["holds"] > current["holds"]
-                        and reaction["entry_flow"] and reaction["test_at"] > current["first_test"]):
-                    # A separately defended retest can compress the release line while the
-                    # original price anchor and contract family survive.
-                    current.update(holds=reaction["holds"], trigger_level=reaction["trigger_level"],
-                                   test_at=reaction["test_at"])
-            break_plans = [p for p in plans if p["confirmation"] == "ACCEPTED_LEVEL"]
-            nearer_break = any(side * (p["level"] - current["trigger_level"]) >= price["noise"]
-                               and side * (spot - p["level"]) < side * (spot - current["trigger_level"])
-                               for p in break_plans)
-            if nearer_break and (current["confirmation"] != "REACTION" or current["stage"] == "WATCH"):
-                current = None
-                plans = break_plans
-        if not current and plans:
-            plan = max(plans, key=lambda p: (p["confirmation"] in ("ACCEPTED_LEVEL", "PROVISIONAL_LEVEL"), p["entry_flow"],
-                                             p["confirmation"] == "REACTION", p["holds"], side * p["level"]))
-            current = create_opportunity(snapshot, plan, price, grid, chain, spot)
-            current.update(last_test_at=iso(slot), prepared_range=price["a10"])
-            pending[leg] = current
-        if current:
-            advance_opportunity(current, price, snapshot, bars, flows[side], spot, grid, chain)
-        assessments.append(dict(side=side, reason=current["reason"] if current else "NO_STRUCTURAL_OPPORTUNITY",
-                                stage=current["stage"] if current else None,
-                                level=current["level"] if current else None,
-                                trigger_level=current["trigger_level"] if current else None))
+    for side in (1, -1):
+        flow = flows[side]
+        lane_plans = {}
+        for plan in proposals(price, bars, snapshot, side, flow, spot):
+            if opportunity_key(snapshot, plan) not in retired:
+                lane_plans.setdefault(opportunity_lane(plan), []).append(plan)
+        for lane, plans in lane_plans.items():
+            current = pending.get(lane)
+            if current and current["stage"] == "ACTIVE":
+                continue
+            proposed = max(plans, key=lambda p: (
+                p["confirmation"] == "ACCEPTED_LEVEL", p["confirmation"] == "PROVISIONAL_LEVEL",
+                p["entry_flow"], side * p["level"]
+            ))
+            proposed_id = opportunity_key(snapshot, proposed)
+            if current and current["id"] == proposed_id:
+                if proposed["confirmation"] == "ACCEPTED_LEVEL":
+                    current.update(confirmation="ACCEPTED_LEVEL", test_at=proposed["test_at"])
+                continue
+            replace = current is None or (
+                proposed["confirmation"] == "ACCEPTED_LEVEL"
+                and side * (proposed["level"] - current["level"]) >= 0
+            ) or (
+                proposed["confirmation"] == "REACTION" and proposed["level"] != current["level"]
+                and proposed["first_test"] > current["test_at"]
+            )
+            if replace:
+                pending[lane] = create_opportunity(snapshot, proposed, price, grid, chain, spot)
 
-    choices = [p for p in pending.values() if p["stage"] != "ACTIVE"]
-    actionable = [p for p in choices if not p["reasons"]]
-    pool = actionable or choices
-    selected = max(pool, key=lambda p: (p["structure_evidence"]["supporting_intervals"], p["side"] == price["direction"],
-                                        p["holds"], p["prepared_at"]), default=None)
-    return selected, assessments
+    for watch in pending.values():
+        if watch["stage"] == "ACTIVE":
+            continue
+        view = advance_opportunity(watch, price, snapshot, bars, flows[watch["side"]], spot, grid, chain)
+        choices.append(view)
+    choices = sorted(actionable_views(choices, price),
+                     key=lambda view: (not view["reasons"], opportunity_priority(view, price)), reverse=True)
+    for view in choices:
+        assessments.append({key: view[key] for key in ("side", "reason", "stage", "level", "trigger_level", "kind")}
+                           | {"holds": view["structure_evidence"]["holds"], "id": view["id"]})
+    return choices, assessments
 
 
 def paired_oi(chain, prior, snapshot, rules):
@@ -2471,9 +2550,10 @@ def market_step(snapshot, state, chain, prior, tick, rules):
                 for item in book.values() if item.get("accepted_at") == moment and item.get("previous_role")]
     price = corridor_step(memory, nodes, bars, ten, step, a, noise, a10, prior_close, flows,
                           levels={item["level"]: item for item in book.values()}, accepted=accepted)
-    setup, cases = progress_opportunities(state, context | price, snapshot, bars, flows, spot, grid, chain)
+    choices, cases = progress_opportunities(state, context | price, snapshot, bars, flows, spot, grid, chain)
+    setup = choices[0] if choices else None
     # Audit views are projected from the persisted opportunity lifecycle.
-    watch = next((x for x in memory["opportunities"].values()
+    watch = next((x for x in choices
                   if x["side"] == -price["protected"] and x["confirmation"] == "REACTION"), None)
     context.update(
         price,
@@ -2483,7 +2563,7 @@ def market_step(snapshot, state, chain, prior, tick, rules):
         reversal_watch=watch,
         last_opportunity=memory.get("last_opportunity"),
         local_direction=setup["side"] if setup else 0,
-        opportunities=[setup] if setup else [],
+        opportunities=choices,
     )
     return context
 
@@ -2506,8 +2586,10 @@ def objectives(price, setup, flow, spot):
     horizon = route_horizon(price, side, flow)
     defend = next((wall for wall in route if wall["holds"] >= 2), None)
     if defend:
-        local_pressure = defend["level"] in weakening or (
-            flow["sustained"] and any(abs(defend["level"] - x) <= 0.75 * noise for x in weakening))
+        local_pressure = defend["level"] in flow["migration"] or (
+            flow["sustained"] and any(abs(defend["level"] - x) <= 0.75 * noise for x in flow["migration"]))
+        if defend["holds"] == 2 and defend["level"] in flow["demand"]:
+            local_pressure = True
         near_defence = defend["distance"] < max(scale, min(price["a10"], 2 * noise)) and (
             defend["holds"] >= 3 or not local_pressure)
         closed_travel = side * (price["last_close"] - setup["trigger_level"])
@@ -2537,7 +2619,7 @@ def objectives(price, setup, flow, spot):
         if first["distance"] < noise or (first["source"] == "10M_PIVOT" and first["distance"] < scale
                                         and price["pause"]):
             return dict(reason="NO_ROOM_BEFORE_OPPOSITION", wall=first)
-    if (first and travel > first["distance"] + noise and first["holds"]
+    if (first and travel > first["distance"] + noise and first["anchored"]
             and first["level"] not in weakening and first["level"] not in previous):
         return dict(reason="ROUTE_MOSTLY_CONSUMED", wall=first, travelled=travel)
 
@@ -2547,6 +2629,12 @@ def objectives(price, setup, flow, spot):
         further = next((wall for wall in reachable if wall["distance"] >= distance + separation), None)
         passage = any(abs(first["level"] - x) <= 0.75 * noise for x in weakening) or (
             first["level"] in previous and flow["aligned"])
+        if first["holds"] >= 2:
+            passage = first["level"] in flow["migration"] or (
+                flow["sustained"] and flow["advancing"] and (first["level"] in previous or any(
+                    abs(first["level"] - level) <= 0.75 * noise for level in flow["migration"])))
+            if first["holds"] == 2 and first["level"] in flow["demand"] and (flow["signed_move"] or 0) >= scale:
+                passage = True
         if first["holds"] < 2 and flow["forward_migration"] and (
             flow["sustained"] or setup["confirmation"] != "REACTION" and flow["advancing"] and flow["net_transfer"]
         ):
@@ -2583,6 +2671,48 @@ def objectives(price, setup, flow, spot):
                 emerging=bool(flow["aligned"] and (flow["sustained"] or previous or weakening)))
 
 
+def independent_route(routes, setup, price, bars, spot, flow):
+    """A consumed origin needs a new structural episode before it can be traded again."""
+    side, level = setup["side"], setup["level"]
+    wall = price["level_book"].get(level, {})
+    noise = price["noise"]
+    same_origin = next((route for route in reversed(routes)
+                        if route["side"] == side and route.get("level") is not None
+                        and abs(route["level"] - level) <= 0.5 * noise), None)
+    prior_route = next((route for route in reversed(routes)
+                        if route["side"] == side and route.get("destination") is not None
+                        and route.get("trigger") is not None
+                        and side * (level - route["trigger"]) >= -noise
+                        and side * (level - route["destination"]) <= 0.5 * noise), None)
+    previous = same_origin or prior_route
+    if not previous:
+        return True
+    closed = previous["closed_at"]
+    reaction = reaction_sequence(wall, side)
+    accepted = wall.get("accepted_at") or ""
+    fresh = max(reaction, accepted)
+    if fresh <= closed:
+        return False
+    role_change = accepted > closed and wall.get("role") == side and wall.get("previous_role") == -side
+    if same_origin and role_change:
+        return True
+    if (not same_origin and role_change and abs(level - previous["destination"]) <= 0.5 * noise
+            and side * (spot - level) >= 0.5 * noise and level in flow["migration"] and flow["forward_migration"]):
+        return True
+    # Require an observed counter-leg before reusing the launch corridor. An older
+    # trade in a different lane never enters this comparison.
+    start, end = timestamp(closed), timestamp(fresh)
+    crest = None
+    for bar in bars:
+        if not start < bar.start + MINUTE <= end:
+            continue
+        signed = side * bar.close
+        crest = signed if crest is None else max(crest, signed)
+        if crest - signed >= price["a10"]:
+            return True
+    return False
+
+
 def evaluate_entries(snapshot, state, config, price, chain, history, chain_issue):
     rules, slot, at = config.rules, snapshot["scan"], snapshot["now"]
     base = dict(
@@ -2603,10 +2733,6 @@ def evaluate_entries(snapshot, state, config, price, chain, history, chain_issue
         return reject("STALE_DISPATCH_OR_ENTRY_CUTOFF")
     if not price["opportunities"]:
         return {**reject("NO_STRUCTURAL_OPPORTUNITY"), "reversal_watch": price.get("reversal_watch")}
-    (setup,) = price["opportunities"]
-    side = setup["side"]
-    leg = leg_for(side)
-    flow = price["flows"][leg]
     if chain_issue or not history:
         return reject(chain_issue or "MISSING_PREVIOUS_COMPARABLE_CHAIN")
     spot = fresh_read(snapshot.get("spot"), "last_price", slot, at, rules)
@@ -2630,12 +2756,30 @@ def evaluate_entries(snapshot, state, config, price, chain, history, chain_issue
     grid = sorted(set(snapshot.get("listed_grid") or chain.grid))
     if not grid:
         return reject("MISSING_LISTED_GRID")
-    base.update(
-        current_atm=nearest(grid, latest.price),
-        refresh_spot=latest.price,
-        anchor_atm=setup["atm"],
-        anchor_strikes=setup["strikes"],
-    )
+    base.update(current_atm=nearest(grid, latest.price), refresh_spot=latest.price)
+    views = price["opportunities"]
+    confirmed = [view for view in views if not view["reasons"]]
+    assessments = []
+    for setup in confirmed or views[:1]:
+        rows, reason = check_opportunity(snapshot, state, price, setup, chain, history[0][1],
+                                         history, grid, latest, quotes, rt, rules)
+        base["candidates"].extend(rows)
+        assessments.append(dict(id=setup["id"], level=setup["level"], kind=setup["kind"], reason=reason))
+        ranked = [row for row in rows if row["reason"] == "QUALIFIED"]
+        if ranked:
+            assessments[-1]["reason"] = "QUALIFIED"
+            selected = max(ranked, key=lambda row: (row["score"], -row["contract"]["spread"]))
+            base.update(anchor_atm=setup["atm"], anchor_strikes=setup["strikes"], assessed=assessments)
+            return {**base, "decision": "QUALIFIED", "selected": {**selected, "setup": setup}}
+    base["assessed"] = assessments
+    base.update(anchor_atm=views[0]["atm"], anchor_strikes=views[0]["strikes"])
+    return reject(assessments[0]["reason"])
+
+
+def check_opportunity(snapshot, state, price, setup, chain, current, history, grid, latest, quotes, rt, rules):
+    side = setup["side"]
+    leg = leg_for(side)
+    flow = price["flows"][leg]
     reasons = list(setup["reasons"])
     required_clearance = price["noise"] if setup["confirmation"] == "PROVISIONAL_LEVEL" else 0
     if (side * (latest.price - setup["trigger_level"]) <= required_clearance
@@ -2651,42 +2795,18 @@ def evaluate_entries(snapshot, state, config, price, chain, history, chain_issue
         reasons.append("DEFENDED_LEVEL_QUOTE_INCURSION")
     if setup["episode"] in state["retired_episodes"]:
         reasons.append("OPPORTUNITY_ALREADY_TRADED")
-    last = (state.get("last_closed_by_side") or {}).get(leg) or state.get("last_closed_setup") or {}
-    closed_at = last.get("closed_at", "")
-    if last.get("side") == side:
-        source = setup["confirmation"]
-        fresh_test = setup["test_at"] > closed_at
-        different_wall = last.get("level") != setup["level"]
-        independent = fresh_test and (
-            source == "ACCEPTED_LEVEL" and different_wall
-            or source == "REACTION" and setup["holds"] >= 2 and (
-                different_wall or setup["structure_evidence"]["supporting_intervals"] >= 2
-            ) and (last.get("reason") != "PREMIUM_STOP" or different_wall or
-                   side * (setup["anchor"] - last.get("anchor", setup["anchor"])) >= 0.5 * price["noise"]
-                   or setup["structure_evidence"]["holds"] >= last.get("holds", 0) + 2)
-        )
-        completed = last.get("reason") == "SECOND_OBJECTIVE" or last.get("target1_hit", False)
-        within_previous_route = completed and last.get("target") is not None and (
-            side * (setup["level"] - last["target"]) <= 0.5 * price["noise"]
-        )
-        cleared_prior_destination = (
-            within_previous_route and source == "ACCEPTED_LEVEL" and different_wall
-            and abs(setup["level"] - last["target"]) <= 0.5 * price["noise"]
-            and side * (latest.price - last["target"]) >= 0.5 * price["noise"]
-            and flow["advancing"] and setup["level"] in flow["migration"] and flow["forward_migration"]
-        )
-        intervening = state.get("last_closed_setup", {})
-        opposite_leg_completed = intervening.get("side") == -side and intervening.get("closed_at", "") > closed_at
-        if not independent or (
-            within_previous_route and source != "REACTION"
-            and not (opposite_leg_completed or cleared_prior_destination)
-        ):
-            reasons.append("INDEPENDENT_STRUCTURE_REQUIRED")
+    if not independent_route(state["closed_routes"], setup, price, contiguous_tail(snapshot["bars"]), latest.price, flow):
+        reasons.append("INDEPENDENT_STRUCTURE_REQUIRED")
     geometry = objectives(price, setup, flow, latest.price)
     if geometry["reason"] != "PLAN":
         reasons.append(geometry["reason"])
-    current = history[0][1]
-    ranked = []
+    elif setup.get("confirmation_basis") == "QUOTE_AFTER_ORDERED_RETEST" and (
+        geometry["distances"][-1] <= geometry["structural_risk"]
+    ):
+        # A quote can time an established reaction while its candle finishes. If the
+        # entire remaining route is smaller than the invalidation distance, wait.
+        reasons.append("AWAIT_CLOSED_TRIGGER_FOR_NARROW_ROUTE")
+    candidates = []
     for strike in setup["strikes"]:
         option = chain.legs.get((strike, leg))
         key = option.key if option else None
@@ -2722,14 +2842,8 @@ def evaluate_entries(snapshot, state, config, price, chain, history, chain_issue
             flow=flow,
             **result,
         )
-        base["candidates"].append(row)
-        if result["reason"] == "QUALIFIED":
-            ranked.append({**row, "setup": setup})
-    if not ranked:
-        return reject(reasons[0] if reasons else "NO_EXECUTABLE_STRIKE")
-    selected = max(ranked, key=lambda x: (x["score"], -x["contract"]["spread"]))
-    setup.setdefault("actionable_at", iso(slot))
-    return {**base, "decision": "QUALIFIED", "selected": selected}
+        candidates.append(row)
+    return candidates, reasons[0] if reasons else "NO_EXECUTABLE_STRIKE"
 
 
 def open_position(row, snapshot, config):
@@ -2782,6 +2896,7 @@ def open_position(row, snapshot, config):
         iv=c["iv"],
         trigger=s["trigger_level"],
         pattern=s["pattern"],
+        opportunity_kind=s["kind"],
         setup_level=s.get("level"),
         setup_evidence=s.get("structure_evidence"),
     )
@@ -2822,34 +2937,13 @@ def close_position(snapshot, state, p, events, observed, reason, bid=None, spot=
         gap_from=p.get("gap_from"),
         quote_at=iso(observed) if bid is not None and reason != "SESSION_EXIT" else p.get("last_quote_at"),
     )
-    state.update(
-        last_exit_slot=iso(snapshot["scan"]),
-        last_exit_at=iso(observed),
-        last_closed_setup={
-            "side": p["side"],
-            "anchor": p.get("protection", p["stop"]),
-            "closed_at": iso(observed),
-            "reason": reason,
-            "level": p.get("setup_level"),
-            "failed_break": (p.get("setup_evidence") or {}).get("breakout")
-            if reason == "PREMIUM_STOP" and not p.get("target1_hit")
-            else None,
-            "trigger": p.get("trigger"),
-            "pattern": p.get("pattern"),
-            "target": p.get("target2"),
-            "target1_hit": p.get("target1_hit", False),
-            "holds": (p.get("setup_evidence") or {}).get("holds", 0),
-        },
-    )
-    state.setdefault("last_closed_by_side", {})[p["instrument_type"]] = state["last_closed_setup"]
-    memory = state.get("structure_memory", {})
-    pending = memory.get("opportunities", {})
-    opportunity = pending.get(p["instrument_type"])
-    if opportunity and opportunity["id"] == p.get("setup_id"):
-        pending.pop(p["instrument_type"])
-        memory["last_opportunity"] = dict(id=opportunity["id"],
-            stage="COMPLETED" if reason == "SECOND_OBJECTIVE" or p.get("target1_hit") else "INVALIDATED",
-            reason=reason, at=iso(observed))
+    state.update(last_exit_slot=iso(snapshot["scan"]), last_exit_at=iso(observed))
+    routes = state.setdefault("closed_routes", [])
+    routes.append(dict(side=p["side"], level=p.get("setup_level"), closed_at=iso(observed),
+                       trigger=p.get("trigger"), destination=p.get("target2")))
+    del routes[:-120]
+    stage = "COMPLETED" if reason == "SECOND_OBJECTIVE" or p.get("target1_hit") else "INVALIDATED"
+    retire_opportunity(state.get("structure_memory", {}), p["instrument_type"], p.get("setup_id"), stage, reason, observed)
     if p["status"] == "EXITED":
         state["position"] = None
     return dict(action=p["status"], reason=reason, premium=bid, ambiguity=ambiguity)
@@ -3388,6 +3482,33 @@ def manage_observations(snapshot, state, price, rules, events, trace, history=()
     )
 
 
+def migrate_opportunities(state):
+    memory = state.setdefault("structure_memory", {})
+    if state["unified_schema"] == 6:
+        for obsolete in ("setup", "reversal_watch", "directional_drive", "corridor", "guard", "protected"):
+            memory.pop(obsolete, None)
+    for watch in memory.get("opportunities", {}).values():
+        for field in ("holds", "structure_evidence", "a", "reason", "reasons", "confirmation_basis",
+                      "last_test_at", "prepared_range"):
+            watch.pop(field, None)
+        watch.setdefault("kind", opportunity_kind(watch, {"protected": memory.get("protected", 0), "pause": True}))
+        if watch["confirmation"] == "REACTION" and watch["trigger_level"] == watch["barrier"]:
+            watch["rebase_trigger"] = True
+    if memory.get("opportunities"):
+        memory["opportunities"] = {opportunity_lane(watch): watch for watch in memory["opportunities"].values()}
+    if state["unified_schema"] == 8:
+        state["unified_schema"] = ENGINE_SCHEMA
+        return
+    legacy = state.pop("last_closed_by_side", {})
+    last = state.pop("last_closed_setup", None)
+    if last:
+        legacy.setdefault(leg_for(last["side"]), last)
+    state["closed_routes"] = [dict(side=r["side"], level=r.get("level"), closed_at=r["closed_at"],
+                                  trigger=r.get("trigger"), destination=r.get("target"))
+                              for r in sorted(legacy.values(), key=lambda r: r["closed_at"])]
+    state["unified_schema"] = ENGINE_SCHEMA
+
+
 def process_scan(raw_snapshot, prior_state, config=ScanConfig()):
     supplied = prior_state.get("position")
     if supplied and not raw_snapshot.get("position_tape"):
@@ -3401,6 +3522,7 @@ def process_scan(raw_snapshot, prior_state, config=ScanConfig()):
     snapshot = normalize_snapshot(raw_snapshot)
     state = copy.deepcopy(prior_state)
     state.setdefault("outbox", [])
+    state.setdefault("position", None)
     slot, at = snapshot["scan"], snapshot["now"]
     day, events = snapshot["open"].date().isoformat(), []
     if (
@@ -3411,11 +3533,8 @@ def process_scan(raw_snapshot, prior_state, config=ScanConfig()):
         and timestamp(state["last_decision_at"]) > at
     ):
         return state, {"decision": "OUT_OF_ORDER_SCAN"}, {"management": {"action": "NOT_PROCESSED"}}, events
-    if state.get("v2_session") == day and state.get("unified_schema") == 6:
-        memory = state.setdefault("structure_memory", {})
-        for obsolete in ("setup", "reversal_watch", "directional_drive", "corridor", "guard", "protected"):
-            memory.pop(obsolete, None)
-        state["unified_schema"] = ENGINE_SCHEMA
+    if state.get("v2_session") == day and state.get("unified_schema") in (6, 7, 8):
+        migrate_opportunities(state)
     if state.get("v2_session") != day or state.get("unified_schema") != ENGINE_SCHEMA:
         same_session = state.get("v2_session") == day
         state.update(
@@ -3423,6 +3542,7 @@ def process_scan(raw_snapshot, prior_state, config=ScanConfig()):
             unified_schema=ENGINE_SCHEMA,
             captures=[],
             retired_episodes=[],
+            closed_routes=[],
             oi_levels={},
             structure_memory={},
         )
@@ -3535,6 +3655,9 @@ def process_scan(raw_snapshot, prior_state, config=ScanConfig()):
         blockers.append("UNRESOLVED_NOTIFICATION")
     enabled = config.mode == "replay" or (config.mode == "live" and os.environ.get(ENTRY_APPROVAL_ENV) == "1")
     if decision.get("selected"):
+        chosen = decision["selected"]["setup"]
+        price.update(prepared=chosen, local_direction=chosen["side"])
+        decision["local_direction"] = chosen["side"]
         if blockers:
             decision.update(decision="POSITION_OR_OUTBOX_UNRESOLVED", blockers=blockers)
         elif not enabled:
@@ -3544,6 +3667,7 @@ def process_scan(raw_snapshot, prior_state, config=ScanConfig()):
             p = open_position(row, snapshot, config)
             state["position"] = p
             row["setup"]["stage"] = "ACTIVE"
+            state["structure_memory"]["opportunities"][opportunity_lane(chosen)]["stage"] = "ACTIVE"
             state["retired_episodes"].append(row["setup"]["episode"])
             del state["retired_episodes"][:-120]
             position_event(
@@ -3703,6 +3827,8 @@ def expire_unattempted_entry(state, item, now):
             event.update(status="EXPIRED", expired_at=iso(now), smtp_stage="ENTRY_NEVER_SUBMITTED")
     position = state.get("position")
     if position and position["id"] == position_id:
+        retire_opportunity(state.get("structure_memory", {}), position["instrument_type"], position.get("setup_id"),
+                           "INVALIDATED", "ENTRY_DELIVERY_EXPIRED", now)
         state.update(position=None, last_expired_entry=position_id)
 
 
@@ -4288,6 +4414,9 @@ def run_cli(args):
             raise ScannerError("VERIFIED_POSITION_AND_FLAT_CONFIRMATION_REQUIRED")
         for event in unresolved:
             event.update(status="EXPIRED", expired_at=iso(now), smtp_stage="OPERATOR_CONFIRMED_FLAT")
+        if p:
+            retire_opportunity(state.get("structure_memory", {}), p["instrument_type"], p.get("setup_id"),
+                               "COMPLETED", "OPERATOR_RECONCILED_FLAT", now)
         state.update(position=None, last_exit_at=iso(now))
         state.pop("migration_blocker", None)
         result = {"decision": "OPERATOR_RECONCILED_FLAT", "position_id": position_id}
