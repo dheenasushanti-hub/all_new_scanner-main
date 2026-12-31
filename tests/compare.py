@@ -8,6 +8,7 @@ from pathlib import Path
 import replay_v52 as r
 
 V52 = "c615fdc5de9515cac3f2187a9945800507d52223"
+V53 = "06c01dacaedc954b66734a46664e50c0f3d15d35"
 OUT = r.ROOT / "docs/candidate"
 MODES = ("51", "52", "candidate", "51_common_management", "52_structure",
          "52_participation", "spread_rank", "52_targets", "no_decay", "tight_runner")
@@ -28,7 +29,7 @@ def configure(mode, folder):
     base = load("base52", r.git(r.ROOT, "show", V52 + ":market_scanner.py"), folder)
     if mode in ("51", "52"):
         return old if mode == "51" else base
-    engine = load("trial", (r.ROOT / "market_scanner.py").read_bytes(), folder)
+    engine = load("trial", r.git(r.ROOT, "show", V53 + ":market_scanner.py"), folder)
     if mode == "51_common_management":
         engine.market_step = old.market_step
 
@@ -95,7 +96,7 @@ def main():
         r.csv_output(OUT / (name + ".csv"), data)
     sources = {rev: hashlib.sha256(r.git(r.ROOT, "show", rev + ":market_scanner.py")).hexdigest()
                for rev in (r.BASE, V52)}
-    sources["candidate"] = r.candidate.CODE_HASH
+    sources["candidate"] = hashlib.sha256(r.git(r.ROOT, "show", V53 + ":market_scanner.py")).hexdigest()
     (OUT / "sources.json").write_text(json.dumps(sources, indent=2) + "\n")
 
 

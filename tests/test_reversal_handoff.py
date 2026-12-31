@@ -4,7 +4,9 @@ import unittest
 
 import replay_v52 as replay
 
-m = replay.candidate
+from replay_v6 import load_baseline
+
+m = load_baseline()
 
 
 class ReversalHandoff(unittest.TestCase):

@@ -1,0 +1,46 @@
+test_december_17_continuation (test_candidate.Archive.test_december_17_continuation) ... ok
+test_december_18_defence (test_candidate.Archive.test_december_18_defence) ... ok
+test_december_24_decline (test_candidate.Archive.test_december_24_decline) ... ok
+test_december_28_noise (test_candidate.Archive.test_december_28_noise) ... ok
+test_defended_boundary_and_continuation (test_candidate.Archive.test_defended_boundary_and_continuation) ... ok
+test_expiry_runner_and_rotation (test_candidate.Archive.test_expiry_runner_and_rotation) ... ok
+test_insufficient_data_keeps_single_position (test_candidate.Archive.test_insufficient_data_keeps_single_position) ... ok
+test_local_recovery_needs_bid_mid_neighbours_and_defence (test_candidate.Participation.test_local_recovery_needs_bid_mid_neighbours_and_defence) ... ok
+test_gap_retires_the_prepared_watch (test_reversal_handoff.ReversalHandoff.test_gap_retires_the_prepared_watch) ... ok
+test_original_wall_and_strike_family_survive_until_break (test_reversal_handoff.ReversalHandoff.test_original_wall_and_strike_family_survive_until_break) ... ok
+test_refresh_can_invalidate_the_persisted_turn (test_reversal_handoff.ReversalHandoff.test_refresh_can_invalidate_the_persisted_turn) ... ok
+test_historical_entry_through_live_cli_and_durable_mocked_smtp (test_v52.IntegrationTests.test_historical_entry_through_live_cli_and_durable_mocked_smtp) ... ok
+test_release_workflow_only_changes_local_version_guard (test_v52.IntegrationTests.test_release_workflow_only_changes_local_version_guard) ... ok
+test_state_migration_keeps_original_risk (test_v52.IntegrationTests.test_state_migration_keeps_original_risk) ... ok
+test_upstox_full_market_quote_fallback (test_v52.IntegrationTests.test_upstox_full_market_quote_fallback) ... ok
+test_expiry_reserve_and_explicit_greek_units (test_v52.ParticipationTests.test_expiry_reserve_and_explicit_greek_units) ... ok
+test_genuine_recovery_is_eligible (test_v52.ParticipationTests.test_genuine_recovery_is_eligible) ... ok
+test_roll_stops_at_route_or_contract_identity_change (test_v52.ParticipationTests.test_roll_stops_at_route_or_contract_identity_change) ... ok
+test_rolling_windows_and_persistent_writing (test_v52.ParticipationTests.test_rolling_windows_and_persistent_writing) ... ok
+test_unknown_theta_uses_favourable_bid_erosion_only (test_v52.ParticipationTests.test_unknown_theta_uses_favourable_bid_erosion_only) ... ok
+test_executed_bid_t1_then_t2_and_half_exit (test_v52.RunnerTests.test_executed_bid_t1_then_t2_and_half_exit) ... ok
+test_prior_verified_evidence_and_non_retroactive_pending (test_v52.RunnerTests.test_prior_verified_evidence_and_non_retroactive_pending) ... ok
+test_spot_touch_without_premium_and_existing_stop_binds (test_v52.RunnerTests.test_spot_touch_without_premium_and_existing_stop_binds) ... ok
+test_t2_extension_requires_causal_support_and_intervening_barrier (test_v52.RunnerTests.test_t2_extension_requires_causal_support_and_intervening_barrier) ... ok
+test_current_oi_accepts_a_test_only_at_current_receipt (test_v52.StructureTests.test_current_oi_accepts_a_test_only_at_current_receipt) ... ok
+test_future_candles_and_duplicate_dispatch (test_v52.StructureTests.test_future_candles_and_duplicate_dispatch) ... ok
+test_provisional_failed_break_and_accepted_retest (test_v52.StructureTests.test_provisional_failed_break_and_accepted_retest) ... ok
+test_remote_closes_cannot_flip_untouched_level (test_v52.StructureTests.test_remote_closes_cannot_flip_untouched_level) ... ok
+test_unverified_map_still_seeds_prior_price_range (test_v52.StructureTests.test_unverified_map_still_seeds_prior_price_range) ... ok
+test_dec23_rejection_and_reversal_are_distinct (test_v6.ArchiveV6.test_dec23_rejection_and_reversal_are_distinct) ... ok
+test_dec30_reversal_is_kept (test_v6.ArchiveV6.test_dec30_reversal_is_kept) ... ok
+test_dec31_support_and_delayed_release_resolved (test_v6.ArchiveV6.test_dec31_support_and_delayed_release_resolved) ... ok
+test_expiry_and_no_overlapping_positions (test_v6.ArchiveV6.test_expiry_and_no_overlapping_positions) ... ok
+test_no_entry_if_refresh_reclaims_trigger (test_v6.ArchiveV6.test_no_entry_if_refresh_reclaims_trigger) ... ok
+test_restart_and_duplicate_after_entry (test_v6.ArchiveV6.test_restart_and_duplicate_after_entry) ... ok
+test_same_session_schema_migration_keeps_book_and_held_risk (test_v6.ArchiveV6.test_same_session_schema_migration_keeps_book_and_held_risk) ... ok
+test_all_five_regimes (test_v6.Regimes.test_all_five_regimes) ... ok
+test_normal_pullback_retains_guard (test_v6.Regimes.test_normal_pullback_retains_guard) ... ok
+test_wall_never_flips_on_wick (test_v6.Regimes.test_wall_never_flips_on_wick) ... ok
+
+----------------------------------------------------------------------
+Ran 39 tests in 19.858s
+
+OK
+{"version": "6.0.0", "entry_mode": "APPROVED_LIVE", "mode": "live", "at": "2026-12-31T12:42:53.035415+05:30", "decision": "ENTRY"}
+{"decision": "DELIVERY_ARMED", "count": 1}

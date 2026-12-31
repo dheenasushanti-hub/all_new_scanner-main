@@ -3,7 +3,7 @@ import csv
 from collections import defaultdict
 from compare import OUT, r
 
-versions = ("5.1.0-rc1", "5.2.0-rc1", r.candidate.VERSION)
+versions = ("5.1.0-rc1", "5.2.0-rc1", "5.3.0")
 
 
 def read(name):

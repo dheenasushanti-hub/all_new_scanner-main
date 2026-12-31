@@ -266,6 +266,10 @@ def replay(engine, day, frames):
                              for c in captures):
             captures.append({**market, "spot_value": tick.price if tick else None})
             del captures[:-candidate.PARTICIPATION_INTERVALS]
+        retired = ctx.get("last_opportunity") or {}
+        reasons = [decision["decision"], *(setup.get("reasons") or [])]
+        if retired.get("at") == candidate.iso(norm["scan"]):
+            reasons.append(retired.get("reason"))
         scan = dict(
             engine=engine.VERSION, day=day, slot=slot, decision_at=raw["decision_at"], tier=raw["tier"],
             minute_bars=len(raw.get("spot_minutes", [])), chain=bool(raw.get("chain")),
@@ -281,8 +285,9 @@ def replay(engine, day, frames):
             family=setup.get("strikes"), selected=selected.get("strike"),
             selected_participation=(selected.get("participation") or {}).get("classification"),
             prior_persistent_writing=writing,
-            exhausted=any(r in ("RELEASE_ALREADY_TRAVELLED", "REACTION_TOO_LATE", "MEASURED_ROUTE_CONSUMED")
-                          for r in [decision["decision"], *(setup.get("reasons") or [])]),
+            exhausted=any(r in ("RELEASE_ALREADY_TRAVELLED", "REACTION_TOO_LATE", "MEASURED_ROUTE_CONSUMED",
+                                "MOVE_ALREADY_TRAVELLED", "ORIGINAL_ROUTE_SPENT", "ROUTE_MOSTLY_CONSUMED",
+                                "RELEASE_LOST_PACE") for r in reasons),
             holding=was["id"] if was else None, updates=len(bids),
             amendments=sum(str(b.get("review", "")).startswith("EXTEND_TO_") for b in bids),
             events="|".join(e["kind"] for e in observed),

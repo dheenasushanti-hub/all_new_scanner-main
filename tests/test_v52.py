@@ -134,18 +134,6 @@ class StructureTests(unittest.TestCase):
         self.assertEqual(duplicate["decision"], "DUPLICATE_SCAN")
         self.assertEqual(alerts, [])
 
-    def test_preserved_anchored_family(self):
-        memory = {}
-        px = dict(noise=4, a=20, a10=40, step=50)
-        grid = list(range(25100, 25501, 50))
-        s = dict(side=1, anchor=25295, candidate=True, price_ready=True, pattern="BOUNDARY_DEFENCE",
-                 test_at=m.iso(at(1)), first_test=m.iso(at(1)), level=25300, trigger_level=25305,
-                 reason="CONFIRMED", reasons=[], evidence={"progress": 8}, priority=(True,))
-        one, _ = m.prepare_corridor(memory, [s], px, context(3), 25318, grid, None)
-        two, _ = m.prepare_corridor(memory, [s], px, context(6), 25332, grid, None)
-        self.assertEqual(one["id"], two["id"])
-        self.assertEqual(two["strikes"], [25250, 25200])
-
     def test_unverified_map_still_seeds_prior_price_range(self):
         previous = DAY - timedelta(days=1)
         opens = m.instant(previous, 9, 15)
@@ -334,21 +322,18 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(new, old.replace("5.1.0-rc1", m.VERSION))
 
     def test_historical_entry_through_live_cli_and_durable_mocked_smtp(self):
-        path = ROOT / "audit/market_scan_v2_live_2026-12-29.jsonl"
-        with path.open() as f:
-            frames = [m.legacy_frame(r) for r in m.iter_audit_rows(f) if "09:15" <= (r.get("slot") or "")[11:16] <= "09:33"]
-        self.assertEqual(len(frames), 7)
-        second = frames[-1]
+        from replay_v6 import frames
+        session = [frame for frame, _ in frames("31") if frame["through"][11:16] <= "12:42"]
+        second = session[-1]
+        self.assertEqual(second["through"][11:16], "12:42")
         current = m.timestamp(second["refresh"]["received_at"]) + timedelta(seconds=1)
         day = current.date()
-        initial = {"version": m.STATE_SCHEMA, "v2_schema": m.V2_SCHEMA, "day": day.isoformat(),
-                   "position": None, "outbox": []}
-        state = initial
-        for frame in frames[:-1]:
-            state, decision, _, _ = m.process_scan(frame, state, m.ScanConfig(mode="live"))
-            self.assertIsNone(state["position"])
-            if frame["through"][11:16] == "09:18":
-                self.assertEqual(decision["decision"], "AWAIT_OPENING_PARTICIPATION")
+        state = {"version": m.STATE_SCHEMA, "v2_schema": m.V2_SCHEMA, "day": day.isoformat(),
+                 "position": None, "outbox": []}
+        with patch.dict(os.environ, {m.ENTRY_APPROVAL_ENV: "0"}):
+            for frame in session[:-1]:
+                state, _, _, _ = m.process_scan(frame, state, m.ScanConfig(mode="live"))
+                self.assertIsNone(state["position"])
         with patch.dict(os.environ, {m.ENTRY_APPROVAL_ENV: "0"}):
             paused, decision, _, events = m.process_scan(second, state, m.ScanConfig(mode="live"))
         self.assertEqual(decision["decision"], "SHADOW_ENTRY_DISABLED")
@@ -373,7 +358,7 @@ class IntegrationTests(unittest.TestCase):
             ), patch.object(m, "collect_snapshot", return_value=second):
                 self.assertEqual(m.main(["--scan"]), 0)
                 saved = json.loads(state_path.read_text())
-                self.assertEqual(saved["position"]["strike"], 25250)
+                self.assertEqual(saved["position"]["strike"], 25000)
                 self.assertEqual(saved["outbox"][0]["status"], "CLAIMED")
                 self.assertEqual(m.main(["--arm-delivery"]), 0)
                 self.assertEqual(json.loads(state_path.read_text())["outbox"][0]["smtp_stage"], "ARMED_NO_NETWORK")
@@ -382,7 +367,7 @@ class IntegrationTests(unittest.TestCase):
                     def send(message):
                         item = json.loads(state_path.read_text())["outbox"][0]
                         self.assertEqual(item["smtp_stage"], "LOCAL_SEND_STARTED")
-                        self.assertEqual(str(message["Subject"]), "NIFTY 25250 CE ENTRY")
+                        self.assertEqual(str(message["Subject"]), "NIFTY 25000 CE ENTRY")
                         self.assertIn("Premium T1/T2", message.get_content())
                         return {}
                     smtp.send_message.side_effect = send

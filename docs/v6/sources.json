@@ -1,0 +1,18 @@
+{
+  "archive": "fa613fd0354c866573b457e98967c9e949b05d8e",
+  "baseline": "06c01dacaedc954b66734a46664e50c0f3d15d35",
+  "baseline_sha256": "e873efca4c73004c5420748c169ae21f0f02365ca0f05c698ba74256de980cf2",
+  "candidate_sha256": "7746f33a0df293a3dd9b5096664260a7c53ab086a86cdb49aae16bc0ddf6264f",
+  "sessions": [
+    "11",
+    "18",
+    "21",
+    "22",
+    "23",
+    "24",
+    "28",
+    "29",
+    "30",
+    "31"
+  ]
+}
