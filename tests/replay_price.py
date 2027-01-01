@@ -1,14 +1,13 @@
-"""Compare the price-structure release with v6.2 on pinned chronological tapes."""
+"""Compare the current scanner with v7.0 and v6.2 on pinned chronological tapes."""
 from __future__ import annotations
 
 import argparse
+import csv
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 import json
 from pathlib import Path
 from zipfile import ZipFile
-
-import csv
 
 import replay_v6 as previous
 
@@ -19,8 +18,10 @@ V62_HASH = "c0bf88cee31906850784cbb468cd756dbff5071ed05febb64f48fcca5e0742a0"
 JAN_AUDIT = "7fa371d7b81e1ac7582275e43064c5052368c326"
 SESSIONS = ("11", "17", "18", "21", "22", "23", "24", "28", "29", "30", "31", "01")
 JAN_SLOTS = ("09:21", "09:36", "09:45", "09:48", "09:51", "09:54", "10:09", "10:54", "11:27",
-             "11:30", "12:03", "12:21", "13:18", "13:36", "13:39", "13:48", "14:27", "14:57")
-ABLATION = "7.0.0_NO_MARKET_OI_VETO"
+             "11:30", "12:03", "12:18", "12:21", "13:18", "13:27", "13:36", "13:39", "13:48",
+             "13:51", "14:00", "14:03", "14:27", "14:57")
+V70 = "5c77cd130add473df709bdf8a1458fb83629557e"
+V70_HASH = "bf26c6a9be5a3cc5b7ef19d8c7cbbe32f9c6739ab3dcb72fd6fcf73d17c543f1"
 
 
 def frames(day):
@@ -37,28 +38,13 @@ def baseline():
 
 def run(day):
     tape = frames(day)
-    ref.ANCHORS[day] = JAN_SLOTS if day == "01" else previous.REVIEW_SLOTS.get(day, ())
-    engines = [baseline(), ref.candidate]
+    additions = {"23": ("10:27",), "29": ("13:36",), "31": ("13:03", "14:48")}
+    ref.ANCHORS[day] = JAN_SLOTS if day == "01" else previous.REVIEW_SLOTS.get(day, ()) + additions.get(day, ())
+    engines = [baseline(), previous.load_reference(V70, V70_HASH, "nifty_v70_reference"), ref.candidate]
     results = []
     for engine in engines:
         scans, events, details = ref.replay(engine, day, tape)
         results.append((engine.VERSION, scans, events, details))
-    # This is an offline ablation of the broad entry veto alone. Quotes,
-    # contract-level OI, targets, and risk controls all remain in force.
-    original_version = ref.candidate.VERSION
-    original_participation = ref.candidate.broad_participation
-    def without_veto(flow):
-        label = original_participation(flow)
-        return "MIXED" if label == "PERSISTENT_ADVERSE" else label
-
-    try:
-        ref.candidate.VERSION = ABLATION
-        ref.candidate.broad_participation = without_veto
-        scans, events, _ = ref.replay(ref.candidate, day, tape)
-        results.append((ABLATION, scans, events, []))
-    finally:
-        ref.candidate.VERSION = original_version
-        ref.candidate.broad_participation = original_participation
     if day == "01":
         expected = [(r["slot"][11:16], event["kind"], event["position"]["strike"], event["position"]["instrument_type"],
                      event["position"]["entry_ask"], event.get("premium")) for _, r in tape for event in r["events"]]
@@ -80,22 +66,26 @@ def run(day):
     return day, results
 
 
-def checked_release(events, bundle):
+def checked_release(events, bundle, name, version, sessions):
     if bundle is None:
         return
-    with ZipFile(bundle) as z:
-        old = list(csv.DictReader(z.read("docs/v6.2/events.csv").decode().splitlines()))
-    fields = ("day", "slot", "kind", "position", "strike", "entry", "ref_bid", "t1_spot", "t2_spot")
-    keys = lambda entries: [tuple(str(row[k]) if row[k] is not None else "" for k in fields)
-                            for row in entries if row["engine"] == "6.2.0" and row["day"] in previous.SESSIONS]
-    if keys(old) != keys(events):
-        raise AssertionError("The archived v6.2 release did not reproduce")
+    with ZipFile(bundle) as archive:
+        old = csv.DictReader(archive.read(name).decode().splitlines())
+        fields = ("day", "slot", "kind", "position", "strike", "entry", "ref_bid", "t1_spot", "t2_spot")
+
+        def outcome_key(rows):
+            return [tuple(str(row[k]) if row[k] is not None else "" for k in fields)
+                    for row in rows if row["engine"] == version and row["day"] in sessions]
+
+        if outcome_key(old) != outcome_key(events):
+            raise AssertionError(f"The archived v{version} release did not reproduce")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=ROOT / "docs/v7")
+    parser.add_argument("--output", type=Path, default=ROOT / "docs/v7.1")
     parser.add_argument("--v62-package", type=Path, help="Verify the archived December baseline against the previous release")
+    parser.add_argument("--v70-package", type=Path, help="Verify the previous release event log")
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
@@ -112,11 +102,13 @@ def main():
                 events.extend(session_events)
                 evidence.extend(session_evidence)
                 metrics.append(summarize(day, engine, session_scans, session_events))
-    checked_release(events, args.v62_package)
-    for version in ("6.2.0", ref.candidate.VERSION, ABLATION):
+    checked_release(events, args.v62_package, "docs/v6.2/events.csv", "6.2.0", previous.SESSIONS)
+    checked_release(events, args.v70_package, "validation/events.csv", "7.0.0", SESSIONS)
+    for version in ("6.2.0", "7.0.0", ref.candidate.VERSION):
         metrics.append(summarize("all", version, [r for r in scans if r["engine"] == version],
                                  [r for r in events if r["engine"] == version]))
-    matched = previous.matched_entries(events, "6.2.0", ref.candidate.VERSION)
+    matched = [row for baseline_version in ("6.2.0", "7.0.0")
+               for row in previous.matched_entries(events, baseline_version, ref.candidate.VERSION)]
     regimes = Counter((r["day"], r["engine"], r["native_regime"] if "native_regime" in r else r["regime"],
                        r["native_phase"] if "native_phase" in r else r["phase"], "ENTRY" in r["events"])
                       for r in scans)
@@ -129,7 +121,7 @@ def main():
         for row in evidence:
             log.write(json.dumps(row, separators=(",", ":")) + "\n")
     sources = dict(historical_capture=previous.ARCHIVE, january_audit=JAN_AUDIT, baseline=V62,
-                   baseline_sha256=V62_HASH, candidate_sha256=ref.candidate.CODE_HASH, sessions=SESSIONS)
+                   baseline_sha256=V62_HASH, v70=V70, v70_sha256=V70_HASH, candidate_sha256=ref.candidate.CODE_HASH, sessions=SESSIONS)
     (args.output / "sources.json").write_text(json.dumps(sources, indent=2) + "\n")
 
 

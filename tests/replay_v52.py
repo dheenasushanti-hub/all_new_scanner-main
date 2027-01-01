@@ -156,7 +156,8 @@ def native_structure(engine, raw, memory, bars):
 
 def details_for_row(row):
     return {k: row.get(k) for k in ("strike", "side", "reason", "geometry", "contract",
-                                   "plan", "participation", "reference_quote", "refresh_at")}
+                                   "plan", "participation", "reference_quote", "refresh_at",
+                                   "paced_minutes", "paced_targets")}
 
 
 def recorded_strikes(raw, preflight, chain, history, anchor_family, initial_spot):
@@ -289,7 +290,7 @@ def replay(engine, day, frames):
             prior_persistent_writing=writing,
             exhausted=any(r in ("RELEASE_ALREADY_TRAVELLED", "REACTION_TOO_LATE", "MEASURED_ROUTE_CONSUMED",
                                 "MOVE_ALREADY_TRAVELLED", "ORIGINAL_ROUTE_SPENT", "ROUTE_MOSTLY_CONSUMED",
-                                "RELEASE_LOST_PACE") for r in reasons),
+                                "RELEASE_LOST_PACE", "ROTATION_ROOM_ALREADY_USED") for r in reasons),
             holding=was["id"] if was else None, updates=len(bids),
             amendments=sum(str(b.get("review", "")).startswith("EXTEND_TO_") for b in bids),
             events="|".join(e["kind"] for e in observed),

@@ -25,7 +25,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-VERSION = "7.0.0"
+VERSION = "7.1.0"
 STATE_SCHEMA = "145.0.0"
 IST = timezone(timedelta(hours=5, minutes=30))
 MINUTE = timedelta(minutes=1)
@@ -1571,6 +1571,16 @@ def directional_prices(bars, side, noise, scale):
                 ordered=ordered, stepping=stepping, closes=closes, origin=side * min(tails))
 
 
+def path_velocity(bars, side, noise, scale, driving):
+    """Bound approach speed by net completed progress over overlapping price windows."""
+    ceiling = scale / 3
+    if driving:
+        return ceiling
+    rates = [max(0.0, side * (bars[-1].close - bars[-width].open)) / width
+             for width in (3, 6, 10) if len(bars) >= width]
+    return min(ceiling, max(noise / min(10, len(bars)), median(rates) if rates else 0.0))
+
+
 def corridor_step(memory, nodes, bars, ten, step, a, noise, a10, prior_close, flows, *, levels=None, accepted=()):
     """Maintain a protected swing and its phase using completed price observations."""
     recent = bars[-10:]
@@ -1643,8 +1653,9 @@ def corridor_step(memory, nodes, bars, ten, step, a, noise, a10, prior_close, fl
     if lower and upper and lower["level"] >= upper["level"]:
         corridor["floor" if close < lower["level"] else "ceiling"] = None
     memory.update(protected=bias, guard=guard, swing_peak=peak, last_direction=last_direction, market_regime=regime)
+    velocity = {side: path_velocity(bars, side, noise, a, directional and side == bias) for side in (1, -1)}
     return dict(protected=bias, guard=guard, swing_peak=peak, previous_bias=previous, regime=regime,
-                corridor=corridor, accepted=list(accepted), price_evidence=observations,
+                corridor=corridor, accepted=list(accepted), price_evidence=observations, path_velocity=velocity,
                 step=step, noise=noise, a=a, a10=a10, pause=not directional,
                 contained=not directional and ov3 > 0.5 and ov10 > 0.5, phase=phase,
                 overlap_3=ov3, overlap_10=ov10, direction=release or move, progress=progress,
@@ -1663,7 +1674,7 @@ def structural_route(price, side, spot):
     """Return forward obstacles in price order, with actual defence separated from OI potential."""
     result = {}
     direction_edge = price.get("corridor", {}).get("ceiling" if side > 0 else "floor") or {}
-    for level, role, source, weight in price["nodes"]:
+    for level, role, source, weight in price.get("nodes", ()):
         distance = side * (level - spot)
         if distance <= 0 or role == side:
             continue
@@ -2412,10 +2423,21 @@ def qualify_strike(snapshot, rules, setup, geometry, option, meta, history, flow
     ]
     if not ask.price < targets[0] < targets[1]:
         return rejected("NO_POSITIVE_PROJECTED_PREMIUM_ROOM", participation=participation, decay=decay)
+    # The committed objectives use the directional scenario. Check and rank
+    # the same route under the pace observable in completed underlying bars.
+    observed_speed = geometry.get("approach_speed", speed)
+    slower_times = [max(3, distance / observed_speed) for distance in (t1, t2)]
+    slower_targets = [
+        premium_projection(bid.price, delta, gamma, decay["decay_per_minute"], tick, distance, minutes)
+        for distance, minutes in zip((t1, t2), slower_times, strict=True)
+    ]
+    rotation = geometry.get("rotation")
+    if rotation and (slower_times[0] > remaining or slower_targets[0] <= ask.price):
+        return rejected("NO_EXECUTABLE_ROOM_AT_OBSERVED_PACE", participation=participation, decay=decay,
+                        paced_minutes=slower_times, paced_targets=slower_targets)
     gains = [(target - ask.price) / STOP_POINTS for target in targets]
-    # Both targets are bid projections net of spread and decay relative to the entry ask.
-    # Scale the equal-partial reward by positive participation in the rolling tape.
-    score = math.log1p(sum(gains) / 2) * max(0, 1 + quality["quality"])
+    first_reward = (slower_targets[0] - ask.price) / STOP_POINTS if rotation else gains[0]
+    score = math.log1p((first_reward + gains[1]) / 2) * max(0, 1 + quality["quality"])
     contract = dict(
         key=key,
         leg=option.leg,
@@ -2445,6 +2467,8 @@ def qualify_strike(snapshot, rules, setup, geometry, option, meta, history, flow
         stop=geometry["structural_stop"],
         times=times,
         rr=gains,
+        paced_minutes=slower_times,
+        paced_targets=slower_targets,
     )
     return dict(
         reason="QUALIFIED", contract=contract, plan=plan, participation=participation, score=round(score, 6)
@@ -2588,6 +2612,18 @@ def objectives(price, setup, flow, spot):
     weakening = set(flow["migration"] + flow["demand"])
     previous = set(setup["structure_evidence"]["route_evidence"])
     horizon = route_horizon(price, side, flow)
+    # A contained reaction has to pay before the first price defence, even
+    # if a more distant OI concentration offers a larger projected return.
+    rotation = price["pause"] and setup.get("kind") == "BOUNDARY_ROTATION"
+    live_defence = next((wall for wall in route if wall["holds"] > 0
+                         and wall["state"] in ("DEFENDED", "RETEST_HELD")), None)
+    quote_into_defence = (live_defence and price["pause"] and setup["confirmation"] == "REACTION"
+                          and side * (spot - price["last_close"]) > 0
+                          and live_defence["level"] not in flow["migration"])
+    if live_defence and live_defence["distance"] < noise and (rotation or quote_into_defence):
+        return dict(reason="NO_ROOM_BEFORE_OPPOSITION", wall=live_defence)
+    if rotation and live_defence and live_defence["distance"] <= travel + noise:
+        return dict(reason="ROTATION_ROOM_ALREADY_USED", wall=live_defence, travelled=travel)
     defend = next((wall for wall in route if wall["holds"] >= 2), None)
     if defend:
         local_pressure = defend["level"] in flow["migration"] or (
@@ -2606,7 +2642,7 @@ def objectives(price, setup, flow, spot):
     # Prefer respected spot levels, and use a concentration only as a destination when observable.
     reachable = [wall for wall in route if wall["distance"] <= horizon]
     def clear_checkpoint(wall):
-        if wall["holds"] >= 2:
+        if wall["holds"] >= 2 or rotation and wall is live_defence:
             return False
         if not wall["anchored"] and wall["level"] not in weakening and flow["sustained"] and flow["advancing"]:
             return True
@@ -2619,6 +2655,8 @@ def objectives(price, setup, flow, spot):
     reachable = [wall for wall in reachable if not clear_checkpoint(wall)]
     first = next((wall for wall in reachable if wall["anchored"] or wall["level"] in weakening),
                  reachable[0] if reachable else None)
+    if rotation and live_defence in reachable:
+        first = live_defence
     if first and first["level"] not in weakening:
         if first["distance"] < noise or (first["source"] == "10M_PIVOT" and first["distance"] < scale
                                         and price["pause"]):
@@ -2648,6 +2686,8 @@ def objectives(price, setup, flow, spot):
             flow["sustained"] or setup["confirmation"] != "REACTION" and flow["advancing"] and flow["net_transfer"]
         ):
             passage = True
+        if rotation and first["holds"]:
+            passage = False
         if further and passage:
             distances = [distance, further["distance"]]
             purposes = [first["source"], further["source"]]
@@ -2677,11 +2717,12 @@ def objectives(price, setup, flow, spot):
                 structural_rr=[d / (side * (spot - stop)) for d in distances]
                 if side * (spot - stop) > 0 else None, travelled=travel,
                 edge_response=setup["confirmation"] == "REACTION", next_wall=first, horizon=horizon, noise=noise,
+                approach_speed=price.get("path_velocity", {}).get(side, scale / 3), rotation=rotation,
                 emerging=bool(flow["aligned"] and (flow["sustained"] or previous or weakening)))
 
 
 def independent_route(routes, setup, price, bars, spot, flow):
-    """A consumed origin needs a new structural episode before it can be traded again."""
+    """Require a market reset or settled follow-through after the consumed route."""
     side, level = setup["side"], setup["level"]
     wall = price["level_book"].get(level, {})
     noise = price["noise"]
@@ -2689,12 +2730,13 @@ def independent_route(routes, setup, price, bars, spot, flow):
     same_origin = next((route for route in reversed(routes)
                         if route["side"] == side and route.get("level") is not None
                         and abs(route["level"] - level) <= 0.5 * noise), None)
-    prior_route = next((route for route in reversed(routes)
+    overlapping = next((route for route in reversed(routes)
                         if route["side"] == side and route.get("destination") is not None
                         and route.get("trigger") is not None
                         and side * (level - route["trigger"]) >= -lane_width
                         and side * (level - route["destination"]) <= lane_width), None)
-    previous = same_origin or prior_route
+    previous = max((route for route in (same_origin, overlapping) if route),
+                   key=lambda route: route["closed_at"], default=None)
     if not previous:
         return True
     closed = previous["closed_at"]
@@ -2703,19 +2745,32 @@ def independent_route(routes, setup, price, bars, spot, flow):
     fresh = max(reaction, accepted)
     if fresh <= closed:
         return False
-    role_change = accepted > closed and wall.get("role") == side and wall.get("previous_role") == -side
-    if same_origin and role_change:
-        return True
-    if (not same_origin and role_change and abs(level - previous["destination"]) <= 0.5 * noise
-            and side * (spot - level) >= 0.5 * noise and level in flow["migration"] and flow["forward_migration"]):
-        return True
-    # Require an observed counter-leg before reusing the launch corridor. An older
-    # trade in a different lane never enters this comparison.
     start, end = timestamp(closed), timestamp(fresh)
+    settled = [bar for bar in bars if start < bar.start + MINUTE <= end]
+    destination = previous.get("destination")
+    if destination is not None and abs(level - destination) <= 0.5 * noise and accepted > closed:
+        # The candle that first clears the completed destination belongs to
+        # the old leg. A retest or additional closed travel opens the next one.
+        if wall.get("interaction") == "RETEST_HELD" and reaction > closed:
+            return side * (spot - level) > 0
+        clearance = [side * (bar.close - level) for bar in settled]
+        last_reclaim = max((i for i, gap in enumerate(clearance) if gap <= 0), default=-1)
+        outside = clearance[last_reclaim + 1:]
+        spot_clearance = side * (spot - level)
+        if len(outside) >= 2:
+            continued = min(outside[-1], spot_clearance) - outside[0] >= noise
+            runner_released = (previous.get("runner_stop") and spot_clearance >= noise
+                               and all(a < b for a, b in pairwise(outside)))
+            if continued or runner_released:
+                obstacle = next(iter(structural_route(price, side, spot)), None)
+                spent = (obstacle and obstacle["state"] == "APPROACHED"
+                         and spot_clearance >= obstacle["distance"]
+                         and obstacle["level"] not in flow["migration"])
+                return not spent
+
+    # Another move from the original corridor needs a completed counter-leg.
     crest = None
-    for bar in bars:
-        if not start < bar.start + MINUTE <= end:
-            continue
+    for bar in settled:
         signed = side * bar.close
         crest = signed if crest is None else max(crest, signed)
         if crest - signed >= price["a10"]:
@@ -2778,7 +2833,8 @@ def evaluate_entries(snapshot, state, config, price, chain, history, chain_issue
         ranked = [row for row in rows if row["reason"] == "QUALIFIED"]
         if ranked:
             assessments[-1]["reason"] = "QUALIFIED"
-            selected = max(ranked, key=lambda row: (row["score"], -row["contract"]["spread"]))
+            selected = max(ranked, key=lambda row: (row["score"], -row["contract"]["spread"],
+                                                    (row.get("participation") or {}).get("quality", 0)))
             base.update(anchor_atm=setup["atm"], anchor_strikes=setup["strikes"], assessed=assessments)
             return {**base, "decision": "QUALIFIED", "selected": {**selected, "setup": setup}}
     base["assessed"] = assessments
@@ -2953,7 +3009,8 @@ def close_position(snapshot, state, p, events, observed, reason, bid=None, spot=
     state.update(last_exit_slot=iso(snapshot["scan"]), last_exit_at=iso(observed))
     routes = state.setdefault("closed_routes", [])
     routes.append(dict(side=p["side"], level=p.get("setup_level"), closed_at=iso(observed),
-                       trigger=p.get("trigger"), destination=p.get("target2")))
+                       trigger=p.get("trigger"), destination=p.get("target2"),
+                       runner_stop=bool(reason == "PREMIUM_STOP" and p.get("target1_hit"))))
     del routes[:-120]
     stage = "COMPLETED" if reason == "SECOND_OBJECTIVE" or p.get("target1_hit") else "INVALIDATED"
     retire_opportunity(state.get("structure_memory", {}), p["instrument_type"], p.get("setup_id"), stage, reason, observed)
@@ -3225,14 +3282,14 @@ def review_runner(snapshot, p, price, quote, spot, path, rules):
         return "KEEP_UNCONFIRMED_SPOT"
     # Do not jump a retained wall. A nearer milestone must be weakening
     # or have changed role before the next part of the route can open up.
-    ahead = [(wall["distance"], wall["level"], wall["source"])
-             for wall in structural_route(price, side, spot)]
     destination = None
-    for distance, level, source in ahead:
+    for wall in structural_route(price, side, spot):
+        level = wall["level"]
         if side * (level - p["target2"]) >= price["noise"]:
-            destination = (distance, level, source)
+            destination = (wall["distance"], level, wall["source"])
             break
-        if level not in flow["migration"] and level not in flow["demand"]:
+        defended = wall["holds"] >= 2 and wall["state"] in ("DEFENDED", "RETEST_HELD")
+        if defended or level not in flow["migration"] and level not in flow["demand"]:
             return "KEEP_INTACT_WALL"
     if not destination:
         return "KEEP_NO_MAJOR_LEVEL"

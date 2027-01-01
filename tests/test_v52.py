@@ -297,6 +297,10 @@ class RunnerTests(unittest.TestCase):
         px["flows"]["CE"]["migration"] = [25345]
         self.assertEqual(m.review_runner(snap, p, px, m.Reading(at(12, 10), 140), 25330, path, RULES),
                          "KEEP_AWAIT_CURRENT_PARTICIPATION")
+        px["level_book"] = {25345: dict(role=-1, resistance_holds=2, interaction="DEFENDED",
+                                       defence_at=m.iso(at(12, 8)))}
+        self.assertEqual(m.review_runner(snap, p, px, quote, 25330, path, RULES), "KEEP_INTACT_WALL")
+        px["level_book"].clear()
         self.assertEqual(m.review_runner(snap, p, px, quote, 25330, path, RULES), "EXTEND_TO_PRIOR_HIGH")
         self.assertEqual(p["target2"], 25390)
         self.assertGreater(p["premium_targets"][1], 160)
