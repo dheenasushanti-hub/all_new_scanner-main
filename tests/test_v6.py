@@ -147,7 +147,7 @@ class ArchiveV6(unittest.TestCase):
                          ("ENTRY", 25250, 211.90))
         boundary, = tape["12:18"][-1]
         setup = tape["12:18"][3]["selected"]["setup"]
-        self.assertEqual(setup["confirmation_basis"], "QUOTE_AFTER_ORDERED_RETEST")
+        self.assertEqual(setup["confirmation_basis"], "QUOTED_STAIRCASE")
         self.assertEqual((boundary["kind"], boundary["position"]["strike"], boundary["position"]["entry_ask"]),
                          ("ENTRY", 25250, 218.80))
         self.assertEqual([(e["kind"], e["premium"]) for slot in ("12:21", "12:24") for e in tape[slot][-1]],

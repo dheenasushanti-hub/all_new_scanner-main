@@ -22,7 +22,7 @@ class OpportunityTests(unittest.TestCase):
                 item = dict(role=side, defended_test=pivot, **{hold_field: 2})
                 origin = dict(side=side, pattern="BOUNDARY_DEFENCE", confirmation="REACTION", level=level,
                               trigger_level=destination, barrier=destination, anchor=level,
-                              first_test=m.iso(at(24)), test_at=m.iso(at(24)), entry_flow=True)
+                              first_test=m.iso(at(24)), test_at=m.iso(at(24)))
                 price = dict(level_book={level: item}, route="OPTION_CHAIN", previous_oi_at=m.iso(at(27, 8)),
                              oi_at=m.iso(at(30, 8)), accepted=[], protected=-side, noise=5, a=12, a10=30,
                              pause=True, progress=0)
@@ -35,6 +35,7 @@ class OpportunityTests(unittest.TestCase):
                 snapshot["scan"] = at(30)
                 flow = dict(aligned=False, sustained=False, advancing=False, migration=[], demand=[],
                             forward_migration=[], signed_move=0)
+                price["price_evidence"] = {side: m.directional_prices(partial, side, 5, 12)}
                 mixed = m.advance_opportunity(watch, price, snapshot, partial, flow, partial[-1].close, grid, None)
                 self.assertEqual(mixed["structure_evidence"]["holds"], 2)
                 self.assertEqual(mixed["stage"], "PREPARED")
@@ -47,6 +48,7 @@ class OpportunityTests(unittest.TestCase):
                 price.update(previous_oi_at=price["oi_at"], oi_at=m.iso(at(33, 8)))
                 flow.update(aligned=True, demand=[destination], signed_move=13)
                 spot = confirmed[-1].close
+                price["price_evidence"] = {side: m.directional_prices(confirmed, side, 5, 12)}
                 release = m.advance_opportunity(watch, price, snapshot, confirmed, flow, spot, grid, None)
                 self.assertEqual(release["stage"], "CONFIRMED")
                 self.assertEqual(release["reason"], "QUALIFIED_STRUCTURE")

@@ -306,6 +306,7 @@ def replay(engine, day, frames):
                 refresh_receipt=(raw.get("refresh") or {}).get("received_at"),
                 held_strike=was["strike"] if was else None,
                 corridor=ctx.get("corridor"), assessments=ctx.get("assessments"),
+                guard=ctx.get("guard"), price_evidence=ctx.get("price_evidence"), opening=ctx.get("opening"),
                 flows=ctx.get("flows"), eligible=decision.get("anchor_strikes"),
                 candidates=list(map(details_for_row, decision.get("candidates", []))),
                 observed_strikes=contracts,
